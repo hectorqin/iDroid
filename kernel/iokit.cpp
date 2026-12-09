@@ -797,7 +797,12 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       return;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4) {
+    const bool planar_rgb = lay.pixel_format == 0x62336138 && lay.plane_count > 0;  // b3a8
+    const auto& plane = lay.planes[0];
+    const uint64_t stride = planar_rgb ? plane.bytes_per_row : lay.bytes_per_row;
+    const uint64_t offset = planar_rgb ? plane.offset : 0;
+    if (!w || !h || w > 8192 || h > 8192 || (planar_rgb ? plane.bytes_per_element : lay.bytes_per_element) != 4 ||
+        offset > lay.alloc_size || stride < w * 4u || stride > (lay.alloc_size - offset) / h) {
       ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element", swap_id, surface_id, w, h,
            lay.bytes_per_element);
       iosurface::unhold(surface_id);
@@ -808,7 +813,10 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
+      if (lay.pixel_format != g_front.picture.pixel_format)
+        logf("framebuffer: scanout %ux%u fourcc %#x, row %llu, planes %u", w, h, lay.pixel_format,
+             (unsigned long long)stride, lay.plane_count);
+      g_front.picture = {static_cast<const uint8_t*>(base) + offset, w, h, stride, lay.pixel_format};
     }
     if (old) iosurface::unhold(old);
   }

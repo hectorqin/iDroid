@@ -134,8 +134,30 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
-    const uint8_t* s = p.bgra + y * p.bytes_per_row;
+    const uint8_t* s = p.pixels + y * p.bytes_per_row;
     uint32_t x = 0;
+    // w30r and the colour plane of b3a8 use Metal's extended-range codes:
+    // black is 384, white is 894. l10r uses the full 10-bit range. The panel is opaque.
+    const bool xr = p.pixel_format == 0x77333072 || p.pixel_format == 0x62336138;
+    if (xr || p.pixel_format == 0x6c313072) {
+      auto channel = [xr](uint32_t word) -> uint8_t {
+        const uint32_t code = word & 1023;
+        if (!xr) return (code * 255 + 511) / 1023;
+        if (code <= 384) return 0;
+        if (code >= 894) return 255;
+        return (code - 384 + 1) / 2;
+      };
+      for (; x < p.width; ++x, s += 4, d += 4) {
+        uint32_t word;
+        memcpy(&word, s, 4);
+        h0 = (h0 ^ word) * kPrime;
+        d[0] = channel(word >> 20);
+        d[1] = channel(word >> 10);
+        d[2] = channel(word);
+        d[3] = 255;
+      }
+      continue;
+    }
 #ifdef __aarch64__
     for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
       uint8x16_t v0 = vld1q_u8(s);
