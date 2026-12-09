@@ -566,6 +566,19 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
     return 0;
   }
 
+  // A shared destination must receive the bytes in its original mapping. Remapping
+  // it to a private CoW snapshot below would leave its backing file unchanged;
+  // iconservicesagent writes its icon-store files with vm_copy this way.
+  MapInfo dmi;
+  if ((map_info(dst, &dmi) && dmi.shared) ||
+      (map_info(dst + size - 1, &dmi) && dmi.shared)) {
+    prepare_write(dst, size);
+    memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
+    ILOG(kVm, "vm_copy %#llx+%#llx -> %#llx: copied into shared mapping",
+         (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst);
+    return 0;
+  }
+
   ensure_table();
 
   // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.

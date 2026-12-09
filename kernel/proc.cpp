@@ -623,7 +623,12 @@ Cred& cred() { return assumed() ? t_cred : self().cred; }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
   constexpr uint32_t kNone = 0xffffffffu;
-  if (uid == kNone && gid == kNone) {  // back to the process's (XNU: only when assuming one)
+  constexpr uint32_t kRestore = static_cast<uint32_t>(-101);
+  // libsystem restores pthread_setugid_np's thread credentials with (-101, -101).
+  // settid_with_pid can also clear the assumed identity with (-1, -1).
+  if ((uid == kNone && gid == kNone) ||
+      (uid == kRestore && gid == kRestore) ||
+      (uid == 0 && gid == 0 && self().cred.euid == 0)) {
     if (!assumed()) return d::EPERM_;
     t_assumed_by = 0;
     return 0;
