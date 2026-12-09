@@ -72,6 +72,25 @@ Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
 app's `files` directory does the same on purpose. The host's log is `files/gpu-host.log`.
 
+### Adreno 740 on Android 14
+
+On the NIO N2301, the stock driver does not meet the runtime's shader requirements. An
+app-private Mesa Turnip 26.3.2 ICD and the Khronos loader ran an iOS Metal draw and compute
+dispatch on this phone: all 4,096 BGRA pixels and 1,024 output words matched. The runtime
+still measures queue durations in GPU ticks, but Metal reports zero for absolute GPU times
+because this ICD has no calibrated timestamps.
+
+For development, `ANDROID_SERIAL=... scripts/test-turnip-driver.py` stages the pinned driver
+beside the app's test files. Build the test host and guest programs as below, then run
+`IDROID_TARGET=app IDROID_TEST_TURNIP=1 BUNDLE=keep scripts/test-gpu.sh /usr/local/bin/metaltri`
+with `ANDROID_SERIAL` exported. This selects the driver for that test, not for ordinary APK boots.
+
+The installed firmware also reached SpringBoard with this driver. To display it, run the
+host without `--display`: this ICD does not offer `VK_KHR_android_surface`. The panel link
+reads the composed `b3a8` IOSurface and converts its 10-bit colour plane to RGBA8. Some Core
+Animation draws that fetch an attachment (`luma_boost_lph`) and storage writes to two-plane
+XR10 textures are still refused; the Home Screen appearing does not validate those effects.
+
 ```sh
 scripts/gpu-sources.sh && scripts/build-gpu.sh && scripts/build.sh && scripts/build-apk.sh
 scripts/demo.sh                 # installs the app and the firmware, and opens it
