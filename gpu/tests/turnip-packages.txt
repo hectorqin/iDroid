@@ -1,0 +1,16 @@
+# Termux main/aarch64: SHA-256, package path, shared libraries needed for offscreen Turnip.
+0da3a24d558b93c92bcf8d611e0826a99ff96e396b148e6cdf33b47c47c57ff6 pool/main/liba/libandroid-shmem/libandroid-shmem_0.7_aarch64.deb libandroid-shmem.so
+f2f145d6135ad4843ac9670153be3e3944dc1e6f1736d46d2306c28f2b86f517 pool/main/liba/libandroid-support/libandroid-support_29-1_aarch64.deb libandroid-support.so
+53d0b84a7ba7459024257cb94d5b136fe13ef858567f65a8064b35950799f2ca pool/main/libc/libc++/libc++_30_aarch64.deb libc++_shared.so
+0cbe82140cf325c15473fbf53a3711fc7a2fb88e36a3eea58a3267c461ab4a17 pool/main/libd/libdrm/libdrm_2.4.134_aarch64.deb libdrm.so
+b02d4d1ce52c70c621f2c550d4b79b465b5ab4b89a0f29719657ccef946de73b pool/main/libf/libffi/libffi_3.8.3_aarch64.deb libffi.so
+f03ea02f7d523399514e2463c5459dab234b802bbda41a61c0340b4011dc773d pool/main/libw/libwayland/libwayland_1.26.0_aarch64.deb libwayland-client.so
+c5206ee9cc26a63985d110b57bc24f23c7c97505e6100c4d6a8547a1aeed5532 pool/main/libx/libx11/libx11_1.8.14_aarch64.deb libX11-xcb.so
+2d86bed61ce89dd8fdb55e565aede10155f2ce3adaccb61d5f1375aec3314083 pool/main/libx/libxau/libxau_1.0.12-2_aarch64.deb libXau.so
+191c3642b6a8c754bc75b69b94a81858ecb5f18766dc085aff55559b8087ad34 pool/main/libx/libxcb/libxcb_1.17.0-1_aarch64.deb libxcb-dri3.so libxcb-present.so libxcb-randr.so libxcb-shm.so libxcb-sync.so libxcb-xfixes.so libxcb.so
+caea0cf5c0028af0840774094b8900ef7afffd8f9bbd7b1abfbe66851f0d6077 pool/main/libx/libxdmcp/libxdmcp_1.1.5-2_aarch64.deb libXdmcp.so
+7644c2969c2ce4d763785bd2a85eb32ccf8e5ad40228cd92b193f7edb6398d92 pool/main/libx/libxshmfence/libxshmfence_1.3.3-1_aarch64.deb libxshmfence.so
+86ddf3259d529882f41b6da287b395c8e9a11465d40bec7e1930878c70a75cb8 pool/main/m/mesa-vulkan-icd-freedreno/mesa-vulkan-icd-freedreno_26.3.2_aarch64.deb libvulkan_freedreno.so
+ab1bcfa696e275c5486c46bbaf845133adddd8a8f9f8a2e9ac1b8b4ef422db93 pool/main/v/vulkan-loader-generic/vulkan-loader-generic_1.4.370_aarch64.deb libvulkan.so.1
+e3027565ae50bcd8ba5113c988b589754ae192c9cc3e6afbe3e4ed7c06b2598e pool/main/z/zlib/zlib_1.4_aarch64.deb libz.so.1
+c487af7d68664585cc5187330acc7a7a054614cb742fcbb1d8a62e214bb3368a pool/main/z/zstd/zstd_1.6.0_aarch64.deb libzstd.so.1
