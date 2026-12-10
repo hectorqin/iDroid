@@ -77,9 +77,9 @@ is started again with `--driver` on the package's library directory, and Turnip 
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
 `files/gpu-driver` keeps which driver the last host took a device with, tried first at
 the next boot while the package and the system are the same (an update of either tries the
-device's own driver first again). An empty file `files/gpu-zero-copy` is optional and off by
-default: only then does the Turnip host also get `--zero-copy` (it draws into this process's
-AHardwareBuffers). Remove the file and restart to go back to the relay above. The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+device's own driver first again). Turnip, as the system loader's HAL module, presents through the
+same Android window as the device's driver, so the app gives neither `--zero-copy`; that option
+is for a driver with no Android window (`files/gpu-host.args` can add it). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it).

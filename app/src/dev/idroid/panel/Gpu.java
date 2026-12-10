@@ -49,8 +49,6 @@ final class Gpu {
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
-    /** An empty file here opts the Turnip host into --display RELAY --zero-copy. Absent: the default. */
-    private static final String ZERO_COPY = "gpu-zero-copy";
 
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
@@ -68,29 +66,25 @@ final class Gpu {
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
             log.delete();
-            boolean copy = zeroCopy(home);
             for (boolean turnip : drivers(c, home)) {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
                 // host's options in place of -v (--trace: a line for each command buffer), after
-                // the driver's, so that they can change them.
+                // the driver's, so that they can change them. Both drivers present through an Android
+                // window (Turnip as the system loader's HAL module), so neither takes --zero-copy,
+                // which is for a driver with no Android window; gpu-host.args can add it for one.
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-                Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
-                // Optional, Turnip only: the host allocates AHardwareBuffers and Turnip draws into
-                // their dma-bufs. Absent the marker, Turnip uses the same relay as the system driver.
-                if (turnip && copy) cmd.add("--zero-copy");
-                cmd.add(SOCKET);
+                Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
-                            + (turnip && copy ? ", zero-copy" : "") + ")");
+                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver") + ")");
                     remember(c, home, turnip);
                     return options(c);
                 }
@@ -243,11 +237,6 @@ final class Gpu {
             Thread.sleep(100);
         }
         return false;
-    }
-
-    /** Whether the user opted in to the zero-copy display path for the packaged Turnip. */
-    static boolean zeroCopy(File home) {
-        return new File(home, ZERO_COPY).exists();
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
