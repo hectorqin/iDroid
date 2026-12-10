@@ -128,59 +128,71 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
-// Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
-uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
+// Compare against the last frame on this connection. Until the first difference, convert
+// one row into scratch; once different, write the remaining rows straight to the output.
+// This also detects changes that cancel each other in an XOR-based frame hash.
+bool scan(std::vector<uint8_t>* out, std::vector<uint8_t>* row, uint32_t* width, uint32_t* height) {
   auto lock = g_scanout_lock.load();
   auto unlock = g_scanout_unlock.load();
   Picture p;
-  if (!lock || !unlock || !lock(&p)) return 0;
-  out->resize(static_cast<size_t>(p.width) * p.height * 4);
-  uint8_t* d = out->data();
-  constexpr uint64_t kPrime = 0x100000001b3ull;
-  uint64_t h0 = 0xcbf29ce484222325ull ^ (static_cast<uint64_t>(p.width) << 32 | p.height);
-  uint64_t h1 = 0x9e3779b97f4a7c15ull ^ h0;
-  uint64_t h2 = 0xbf58476d1ce4e5b9ull ^ h1;
-  uint64_t h3 = 0x94d049bb133111ebull ^ h2;
+  if (!lock || !unlock || !lock(&p)) return false;
+  bool changed = *width != p.width || *height != p.height;
+  const size_t row_size = static_cast<size_t>(p.width) * 4;
+  out->resize(row_size * p.height);
+  row->resize(row_size);
+  const bool xr = p.pixel_format == 0x77333072 || p.pixel_format == 0x62336138;
+  const bool rgb10 = xr || p.pixel_format == 0x6c313072;
 #ifdef __aarch64__
   const uint8x16_t kSwiz = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
-    const uint8_t* s = p.bgra + y * p.bytes_per_row;
+    const uint8_t* s = p.pixels + y * p.bytes_per_row;
+    uint8_t* dest = out->data() + y * row_size;
+    uint8_t* d = changed ? dest : row->data();
     uint32_t x = 0;
 #ifdef __aarch64__
-    for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
-      uint8x16_t v0 = vld1q_u8(s);
-      uint8x16_t v1 = vld1q_u8(s + 16);
-      uint8x16_t v2 = vld1q_u8(s + 32);
-      uint8x16_t v3 = vld1q_u8(s + 48);
-      vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
-      vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
-      vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
-      vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
-      uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
-      uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
-      h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
-      h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
-      h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
-      h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
+    if (xr) {
+      // Metal XR: black = 384, white = 894. Subtract, halve with rounding, saturate.
+      auto channel = [](uint32x4_t v) {
+        v = vandq_u32(v, vdupq_n_u32(1023));
+        return vminq_u32(vrshrq_n_u32(vqsubq_u32(v, vdupq_n_u32(384)), 1), vdupq_n_u32(255));
+      };
+      for (; x + 4 <= p.width; x += 4, s += 16, d += 16) {
+        uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(s));
+        uint32x4_t rg = vorrq_u32(channel(vshrq_n_u32(v, 20)), vshlq_n_u32(channel(vshrq_n_u32(v, 10)), 8));
+        uint32x4_t ba = vorrq_u32(vshlq_n_u32(channel(v), 16), vdupq_n_u32(0xff000000));
+        vst1q_u8(d, vreinterpretq_u8_u32(vorrq_u32(rg, ba)));
+      }
+    } else if (!rgb10) {
+      for (; x + 4 <= p.width; x += 4, s += 16, d += 16)
+        vst1q_u8(d, vorrq_u8(vqtbl1q_u8(vld1q_u8(s), kSwiz), kAlpha));
     }
 #endif
     for (; x < p.width; ++x, s += 4, d += 4) {
-      uint32_t px;
-      memcpy(&px, s, 4);
-      h0 = (h0 ^ px) * kPrime;
-      d[0] = s[2];
-      d[1] = s[1];
-      d[2] = s[0];
-      d[3] = 0xff;
+      if (rgb10) {
+        uint32_t v;
+        memcpy(&v, s, 4);
+        auto channel = [xr](uint32_t v) -> uint8_t {
+          v &= 1023;
+          if (!xr) return (v * 255 + 511) / 1023;
+          return v <= 384 ? 0 : v >= 894 ? 255 : (v - 383) / 2;
+        };
+        d[0] = channel(v >> 20); d[1] = channel(v >> 10); d[2] = channel(v);
+      } else {
+        d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
+      }
+      d[3] = 255;
+    }
+    if (!changed && memcmp(dest, row->data(), row_size) != 0) {
+      changed = true;
+      memcpy(dest, row->data(), row_size);
     }
   }
   unlock();
   *width = p.width;
   *height = p.height;
-  uint64_t hash = h0 ^ (h1 * 0x9e3779b97f4a7c15ull) ^ (h2 * 0xbf58476d1ce4e5b9ull) ^ (h3 * 0x94d049bb133111ebull);
-  return hash ? hash : 1;
+  return changed;
 }
 
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
@@ -196,8 +208,9 @@ void* serve_client(void* arg) {
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
   create_host_thread(&reader, nullptr, touch_main, &client);
-  std::vector<uint8_t> out;
-  uint64_t sent_hash = 0, scanned_at = 0;
+  std::vector<uint8_t> out, row;
+  uint32_t w = 0, h = 0;
+  uint64_t scanned_at = 0;
   int sent_power = -1;
   while (true) {
     uint32_t hdr[4] = {};
@@ -229,10 +242,7 @@ void* serve_client(void* arg) {
     pthread_mutex_unlock(&g_lock);
     if (skip) continue;
     scanned_at = now_ms();
-    uint32_t w = 0, h = 0;
-    uint64_t hash = scan(&out, &w, &h);
-    if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
-    sent_hash = hash;
+    if (!scan(&out, &row, &w, &h)) continue;
     hdr[0] = kFrameMagic;
     hdr[1] = w;
     hdr[2] = h;

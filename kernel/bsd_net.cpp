@@ -3,10 +3,13 @@
 // Darwin Internet sockets and Network.framework's network path queries.
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -369,14 +372,24 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
 }
 
 // A UDP connect selects a route without sending any packets.
-bool ipv4_route() {
-  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+bool has_route(int family) {
+  int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return false;
-  sockaddr_in dst{};
-  dst.sin_family = AF_INET;
-  dst.sin_port = htons(80);
-  dst.sin_addr.s_addr = htonl(0xc0000201);
-  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  Address dst;
+  if (family == AF_INET) {
+    auto* v4 = reinterpret_cast<sockaddr_in*>(dst.ptr());
+    v4->sin_family = AF_INET;
+    v4->sin_port = htons(80);
+    v4->sin_addr.s_addr = htonl(0xc0000201);  // TEST-NET-1
+    dst.len = sizeof *v4;
+  } else {
+    auto* v6 = reinterpret_cast<sockaddr_in6*>(dst.ptr());
+    v6->sin6_family = AF_INET6;
+    v6->sin6_port = htons(80);
+    inet_pton(AF_INET6, "2001:db8::1", &v6->sin6_addr);
+    dst.len = sizeof *v6;
+  }
+  bool ok = connect(fd, dst.ptr(), dst.len) == 0;
   close(fd);
   return ok;
 }
@@ -416,8 +429,8 @@ Sys necp_action(const uint64_t* a) {
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
-      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
+      uint32_t families = (has_route(AF_INET) ? 4u : 0u) | (has_route(AF_INET6) ? 8u : 0u);
+      Field result[] = {{7, 4, families ? (0x20u | families) : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
       return Sys::ok(sizeof result);
@@ -433,6 +446,66 @@ Sys necp_action(const uint64_t* a) {
 }  // namespace
 
 void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
+
+// dnsproxyd selects the network for this Android UID (including VPN and Private DNS).
+// Use one AF_UNSPEC request, so A and AAAA share one lookup and Android's address ordering.
+// The private sysctl returns 17-byte records: DNS record type, then up to 16 address bytes.
+Sys resolve_addresses(const uint64_t* a) {
+  if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
+  if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
+    return Sys::fail(d::EFAULT_);
+  const char* name = gp<char>(a[4]);
+  for (size_t i = 0; i < a[5]; ++i) {
+    unsigned char c = name[i];
+    if (c <= ' ' || c >= 127 || c == '\\' || c == '"' || c == '^') return Sys::fail(d::EINVAL_);
+  }
+  auto* len = gp<size_t>(a[3]);
+  size_t cap = *len;
+  if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
+  *len = 0;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return Sys::fail(d::err(errno));
+  sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
+  timeval timeout{8, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+  char query[320];
+  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 0 1 6 0", int(a[5]), name) + 1;
+  auto read = [&](void* p, size_t bytes) { return recv(fd, p, bytes, MSG_WAITALL) == ssize_t(bytes); };
+  char code[4];
+  bool ok = !connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) &&
+            send(fd, query, n, MSG_NOSIGNAL) == n && read(code, sizeof code);
+  if (ok && !memcmp(code, "222", 4)) {
+    while (cap - *len >= 17) {
+      uint32_t present, hdr[5], canon;
+      sockaddr_storage addr{};
+      if (!(ok = read(&present, 4)) || !present) break;
+      if (!(ok = read(hdr, sizeof hdr))) break;
+      size_t size = ntohl(hdr[4]);
+      if (!(ok = size <= sizeof addr && read(&addr, size) && read(&canon, 4) && !canon)) break;
+      uint8_t record[17] = {};
+      if (addr.ss_family == AF_INET && size == sizeof(sockaddr_in)) {
+        record[0] = 1;
+        memcpy(record + 1, &reinterpret_cast<const sockaddr_in*>(&addr)->sin_addr, 4);
+      } else if (addr.ss_family == AF_INET6 && size == sizeof(sockaddr_in6)) {
+        const auto& ip = reinterpret_cast<const sockaddr_in6*>(&addr)->sin6_addr;
+        if (IN6_IS_ADDR_LINKLOCAL(&ip)) continue;  // no guest mapping for host scope IDs
+        record[0] = 28;
+        memcpy(record + 1, &ip, 16);
+      } else continue;
+      memcpy(gp<uint8_t>(a[2]) + *len, record, sizeof record);
+      *len += sizeof record;
+    }
+  } else if (ok) {
+    // sendBinaryMsg: big-endian length, then a native Android EAI code.
+    uint32_t bytes = 0;
+    int eai = 0;
+    ok = !memcmp(code, "401", 4) && read(&bytes, 4) && ntohl(bytes) == sizeof eai &&
+         read(&eai, sizeof eai) && (eai == EAI_NODATA || eai == EAI_NONAME);
+  }
+  close(fd);
+  return ok ? Sys::ok() : Sys::fail(d::EIO_);
+}
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network.
@@ -511,8 +584,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int e = dst.read(ep.dst, ep.dst_len);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
+      if (!e && (dst.storage.ss_family == AF_INET ? reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port
+                                                   : reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port) == htons(443) &&
           std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
         int type;
         socklen_t length = sizeof type;
@@ -541,6 +614,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     }
     case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
       bool recv = n == B_recvfrom || n == B_recvfrom_nocancel;
+      if (recv && a[2] && !vm::range_in_guest(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
       uint64_t dst = a[recv ? 4 : 1], len = a[recv ? 5 : 2];
       if ((!recv || dst) && (!vm::range_in_guest(len, 4) ||
           !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), 28u)))) {
@@ -565,6 +639,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_sendto: case B_sendto_nocancel: {
+      if (a[2] && !vm::range_in_guest(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) ? MSG_DONTWAIT : 0);

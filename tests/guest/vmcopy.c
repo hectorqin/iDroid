@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// IconServices uses large mach_vm_copy calls to update shared file mappings.
 // Check shared writes, snapshot isolation, and faults during multi-mapping copies.
 #include <mach/mach.h>
 #include <stdio.h>

@@ -14,6 +14,7 @@
 #pragma once
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <media/NdkImageReader.h>
 
 #include <errno.h>
@@ -30,8 +31,10 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "display_link.h"
+#include "reims_vgpu.h"
 
 class DisplayOut {
  public:
@@ -58,6 +61,65 @@ class DisplayOut {
     std::thread([this] { link_loop(); }).detach();
     return true;
   }
+
+  // The zero-copy start: no image reader and no swapchain. This process allocates a ring of
+  // linear RGBA8 buffers and gives the library their dma-bufs (rvg_android_set_buffer_target); the
+  // library draws into the one `acquire` names, and `frame` hands over the buffer with a sync file
+  // that signals when the GPU is done, which goes on to the app as the frame's fence. No CPU wait,
+  // no copy. Returns false where a buffer or its handle cannot be had (nothing is started then).
+  bool start_zero_copy(uint32_t width, uint32_t height, const std::string& relay) {
+    width_ = width, height_ = height, relay_ = relay;
+    using GetHandle = const NativeHandle* (*)(const AHardwareBuffer*);
+    GetHandle get_handle = nullptr;
+    for (const char* lib : {"libnativewindow.so", "libandroid.so"}) {
+      void* h = dlopen(lib, RTLD_NOW);
+      void* sym = h ? dlsym(h, "AHardwareBuffer_getNativeHandle") : nullptr;
+      if (sym) {
+        get_handle = reinterpret_cast<GetHandle>(sym);
+        break;
+      }
+    }
+    if (!get_handle) {
+      say_("the display: no native handle entry point for a zero-copy ring");
+      return false;
+    }
+    std::vector<int> fds;
+    std::vector<uint32_t> strides;
+    for (int i = 0; i < kRing; ++i) {
+      AHardwareBuffer_Desc want = {};
+      want.width = width, want.height = height, want.layers = 1;
+      want.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+      want.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                   AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+      AHardwareBuffer* buffer = nullptr;
+      if (AHardwareBuffer_allocate(&want, &buffer) != 0 || !buffer) {
+        say_("the display: no buffer %d for the zero-copy ring", i);
+        return false;
+      }
+      AHardwareBuffer_Desc got = {};
+      AHardwareBuffer_describe(buffer, &got);
+      const NativeHandle* nh = get_handle(buffer);
+      if (!nh || nh->numFds < 1) {
+        say_("the display: buffer %d has no dma-buf", i);
+        return false;
+      }
+      ring_.push_back(buffer);
+      fds.push_back(nh->data[0]);
+      strides.push_back(got.stride * 4);
+    }
+    state_.assign(ring_.size(), kFree);
+    // The library duplicates the fds; the buffers stay allocated here for the process's life.
+    if (!rvg_android_set_buffer_target(width, height, static_cast<uint32_t>(ring_.size()), fds.data(), strides.data(),
+                                       this, &DisplayOut::acquire_cb, &DisplayOut::frame_cb)) {
+      say_("the display: the library refused the zero-copy buffers");
+      return false;
+    }
+    zero_copy_ = true;
+    say_("the display: zero-copy ring of %zu buffers, %ux%u", ring_.size(), width, height);
+    std::thread([this] { link_loop(); }).detach();
+    return true;
+  }
+  bool zero_copy() const { return zero_copy_; }
 
   ANativeWindow* window() const { return window_; }
   uint32_t width() const { return width_; }
@@ -91,6 +153,93 @@ class DisplayOut {
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
   static constexpr int32_t kImages = 8;
+  static constexpr int kRing = 4;
+  enum : uint8_t { kFree, kDrawing, kHeld };
+  struct NativeHandle {
+    int version, numFds, numInts, data[0];
+  };
+
+  // The library's call: a buffer free to draw into, or -1. None is offered while the app shows nothing.
+  static int32_t acquire_cb(void* ctx) { return static_cast<DisplayOut*>(ctx)->acquire(); }
+  static void frame_cb(void* ctx, int32_t index, int32_t fd) { static_cast<DisplayOut*>(ctx)->frame(index, fd); }
+
+  int32_t acquire() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (link_ < 0 || !showing_) return -1;
+    for (size_t i = 0; i < state_.size(); ++i)
+      if (state_[i] == kFree) {
+        state_[i] = kDrawing;
+        return static_cast<int32_t>(i);
+      }
+    return -1;
+  }
+
+  // A drawn buffer, with the sync file of its GPU work (-1: done; -2: never drawn).
+  void frame(int32_t index, int32_t fence) {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (index < 0 || static_cast<size_t>(index) >= ring_.size()) {
+      if (fence >= 0) close(fence);
+      return;
+    }
+    if (fence == -2 || link_ < 0 || !showing_) {
+      if (fence >= 0) close(fence);
+      state_[index] = kFree;
+      ++dropped_;
+      return;
+    }
+    if (fence < 0) fence = -1;
+    AHardwareBuffer* buffer = ring_[index];
+    uint64_t id = 0;
+    AHardwareBuffer_getId(buffer, &id);
+    bool ok = true;
+    if (!sent_.count(id)) {
+      AHardwareBuffer_Desc d = {};
+      AHardwareBuffer_describe(buffer, &d);
+      DisplayPacket p = {kDisplayBuffer, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), d.width,
+                         d.height};
+      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
+           AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
+      if (ok) sent_.insert(id);
+    }
+    const uint32_t seq = ++seq_;
+    if (ok) {
+      DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
+                         fence >= 0 ? 1u : 0u};
+      iovec iov = {&p, sizeof p};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+      if (fence >= 0) {
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof control;
+        cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &fence, sizeof(int));
+      }
+      ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+    }
+    if (fence >= 0) close(fence);
+    if (!ok) {
+      state_[index] = kFree;
+      ++dropped_;
+      return;
+    }
+    state_[index] = kHeld;
+    held_index_[seq] = index;
+    ++drawn_;
+    drawn_changed_.notify_all();
+    ++frames_;
+    const double t = now();
+    if (!since_) since_ = t;
+    if (t - since_ >= 1.0) {
+      say_("the display: %u zero-copy frames to the app in %.2f s (%u released, %u dropped)", frames_, t - since_,
+           released_, dropped_);
+      since_ = t, frames_ = presented_ = released_ = dropped_ = forced_ = 0;
+    }
+  }
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -175,6 +324,8 @@ class DisplayOut {
   void forget_link() {  // lock_ held
     for (auto& [seq, image] : held_) AImage_delete(image);
     held_.clear();
+    for (auto& [seq, index] : held_index_) state_[index] = kFree;
+    held_index_.clear();
     sent_.clear();
     showing_ = false;
   }
@@ -214,6 +365,12 @@ class DisplayOut {
         if (n != static_cast<ssize_t>(sizeof p)) break;
         std::lock_guard<std::mutex> hold(lock_);
         if (p.magic == kDisplayReleased) {
+          auto zc = held_index_.find(p.a);
+          if (zc != held_index_.end()) {
+            state_[zc->second] = kFree;
+            held_index_.erase(zc);
+            ++released_;
+          }
           auto it = held_.find(p.a);
           if (it != held_.end()) {
             AImage_delete(it->second);
@@ -260,6 +417,10 @@ class DisplayOut {
   bool showing_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
+  bool zero_copy_ = false;
+  std::vector<AHardwareBuffer*> ring_;     // zero-copy: the buffers the library draws into
+  std::vector<uint8_t> state_;             // each buffer: free, being drawn, or held by the app
+  std::map<uint32_t, int> held_index_;     // the frames the app has, by sequence, as ring indices
   uint32_t seq_ = 0;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, forced_ = 0, failures_ = 0;

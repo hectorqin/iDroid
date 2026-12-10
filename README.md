@@ -111,6 +111,18 @@ report, long-press iDroid's icon → **Settings** → **Share logs** right after
 (before reopening the app, as each boot overwrites the log) and attach the ZIP to a
 [bug report](https://github.com/tiann/iDroid/issues/new/choose).
 
+## Controls in this fork
+
+Android Back sends a swipe from the left edge of iOS. Apps without a previous page or
+without edge navigation may ignore it. Tap the floating **⋯** button for **Back in iOS**,
+**Home Screen**, **App Switcher**, **Install IPA**, **iDroid settings**, or **Shut down iOS**.
+Drag the button up or down to choose its height; on release it docks to the nearer side.
+In settings you can map Android Back to Home, change sound or keep-screen-on, and switch
+between GPU (with CPU fallback) and CPU only. The renderer changes on the next boot: save
+open work, choose **Shut down iOS**, then tap **Power on**. Reopening iDroid after a
+shutdown shows the powered-off page until you tap it. Going to the Android home screen or
+picking an IPA keeps the guest running.
+
 ## Documentation
 
 Want to build iDroid from source, inspect how it works, or contribute?

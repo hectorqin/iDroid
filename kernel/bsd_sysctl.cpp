@@ -17,6 +17,7 @@
 #include "vm.h"
 
 namespace idroid::trap {
+Sys resolve_addresses(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
 namespace {
 
@@ -221,6 +222,7 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr int kAddressesOid = 0x1ffe;  // net.idroid.addresses (bypassing g_dyn)
 Dyn g_dyn[64];
 int g_ndyn;
 
@@ -320,6 +322,14 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
       return Sys::ok();
     }
+    if (nl == sizeof("net.idroid.addresses") - 1 && !memcmp(nm, "net.idroid.addresses", nl)) {
+      // Fixed OID, not a g_dyn slot: a dynamic slot would store the query as its value.
+      int oid = kAddressesOid;
+      memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
+      uint64_t l = 4;
+      memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
+      return Sys::ok();
+    }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
@@ -353,6 +363,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kAddressesOid) return resolve_addresses(a);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -384,6 +395,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
+  if (a[1] == sizeof("net.idroid.addresses") - 1 && !memcmp(nm, "net.idroid.addresses", a[1])) return resolve_addresses(a);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {

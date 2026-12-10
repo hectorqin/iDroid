@@ -27,13 +27,14 @@ void port_gone(uint64_t index);
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot);
 
-// mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
-// ranges map the same file; others are copied). Returns a kern_return_t.
+// mach_vm_remap within this task. With copy=false, alias shared or shareable anonymous
+// ranges; otherwise fall back to remapping the file or copying. Returns a kern_return_t.
 int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
           int* cur, int* max);
 
-// mach_vm_copy within this task: large aligned, non-overlapping copies use CoW for one
-// private destination mapping and stage the source before copying across writable mappings.
+// mach_vm_copy within this task: large aligned, non-overlapping copies may use CoW for one
+// private destination mapping. Split destinations are written in place from a staged
+// snapshot, so shared portions remain shared. Returns a kern_return_t.
 int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
 
 // Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected

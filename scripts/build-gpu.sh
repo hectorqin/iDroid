@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh [lib] [bundle] [host] [record]     (default: lib bundle host)
+#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [driver] [probe]     (default: lib bundle host)
 #
 #   lib     reims-vgpu's host library for Android arm64, laid out as `cargo xtask dist` lays
 #           one out on Linux: build/gpu/dist/lib/libreims_vgpu.so, bin/reims-vgpu-compile (the
@@ -27,6 +27,7 @@
 #           libvulkan_freedreno.so built elsewhere, with TURNIP_NOTICES=FILE, its notices (the
 #           Mesa it was built from, and the copyright notices and terms of what is built into
 #           it), which LICENSES.txt carries in place of those this build collects.
+#   probe   report Vulkan features and window support; needs only the NDK.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 DIST=$GPU_OUT/dist
@@ -252,6 +253,9 @@ for part in "$@"; do
         host) build_host ;;
         record) build_record ;;
         driver) build_driver ;;
-        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver)" >&2; exit 2 ;;
+        probe) mkdir -p "$GPU_OUT/host/bin"
+            "$CXX_aarch64_linux_android" -std=c++17 -O2 -Wall -Wextra -Werror \
+                "$REPO/gpu/host/vulkan-probe.cpp" -ldl -static-libstdc++ -o "$GPU_OUT/host/bin/vulkan-probe" ;;
+        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver, probe)" >&2; exit 2 ;;
     esac
 done

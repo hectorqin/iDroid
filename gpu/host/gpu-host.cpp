@@ -358,7 +358,8 @@ class Host {
     if (display) {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
-      rvg_android_set_native_window(display->window());
+      // Zero-copy: the buffers were given to the library at start_zero_copy, no window.
+      if (!display->zero_copy()) rvg_android_set_native_window(display->window());
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
@@ -2818,6 +2819,7 @@ int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
+  bool zero_copy = false;
   const char* driver = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
@@ -2826,6 +2828,8 @@ int main(int argc, char** argv) {
       g_verbose = true;
     } else if (!strcmp(argv[arg], "--display") && arg + 1 < argc) {
       relay = argv[++arg];
+    } else if (!strcmp(argv[arg], "--zero-copy")) {
+      zero_copy = true;
     } else if (!strcmp(argv[arg], "--mode") && arg + 1 < argc &&
                sscanf(argv[arg + 1], "%ux%u", &mode_width, &mode_height) == 2) {
       arg++;
@@ -2856,7 +2860,7 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] [--driver DIR] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH] [--zero-copy]] [--surface-ram MiB] [--no-batch] [--driver DIR] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -2867,6 +2871,8 @@ int main(int argc, char** argv) {
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --zero-copy      with --display: the GPU draws into this process's AHardwareBuffers through their\n"
+            "                   dma-bufs and the app waits on its sync file; for a driver with no Android window\n"
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
@@ -2905,7 +2911,9 @@ int main(int argc, char** argv) {
   threads::install();
   static Host host;
   static DisplayOut display(say);
-  if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
+  if (relay && !(zero_copy ? display.start_zero_copy(mode_width, mode_height, relay)
+                           : display.start(mode_width, mode_height, relay)))
+    relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   started.store(true);
   std::thread([dump_set] {

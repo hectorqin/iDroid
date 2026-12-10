@@ -41,11 +41,18 @@ static mach_voucher_t persona_voucher(uint32_t persona) {
 }
 
 int main(int argc, char** argv) {
-  if (argc >= 3 && strcmp(argv[1], "--check-container") == 0) {
+  if (argc == 3 && (!strcmp(argv[1], "--check-container") || !strcmp(argv[1], "--check-container-after-exec"))) {
     char cpath[1024] = {};
     int r = sandbox_container_path_for_pid(getpid(), cpath, sizeof cpath);
-    int in_c = _sandbox_in_a_container();
-    return (r == 0 && in_c == 1 && strcmp(cpath, argv[2]) == 0) ? 0 : 1;
+    if (r || _sandbox_in_a_container() != 1 || strcmp(cpath, argv[2])) return 1;
+    if (!strcmp(argv[1], "--check-container")) {
+      // The sandbox container belongs to the process, not to the new image's environment.
+      char* next[] = {argv[0], "--check-container-after-exec", argv[2], NULL};
+      char* envp[] = {"HOME=/var/mobile", NULL};
+      execve(next[0], next, envp);
+      return 1;
+    }
+    return 0;
   }
   int bad = 0;
   uid_t mine = voucher_get_current_persona();

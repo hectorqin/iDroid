@@ -15,4 +15,5 @@ drivers). For build instructions, architecture overview, and test commands, see
 - [The Adreno 740 through Mesa's Turnip](adreno-740-turnip.md) — why Qualcomm's driver for the
   Snapdragon 8 Gen 2 is below metal2vulkan's floor, how `gpu-host --driver` loads Turnip through
   libadrenotools, the optional calibrated timestamps, and the `TP_UBWC_FLAG_HINT` mismatch behind
-  diamond-shaped black dots.
+  diamond-shaped black dots. An empty file `files/gpu-zero-copy` is optional: it adds
+  `--zero-copy` to that same Turnip host (the default path does not).

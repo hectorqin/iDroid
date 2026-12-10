@@ -109,8 +109,346 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..784988530109433f64f2b74df188c825
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          counters.read_cache_data();
          // SAFETY: the cache is the device's.
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2264105428cc67bdf82334234e35f8d3346d1af3..ac783f8091da7a238fd251a2217594873d8c87cb 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -156,6 +156,26 @@ impl DeviceLoss {
+ /// A scheduled or completed handler.
+ pub(crate) type Handler = Box<dyn FnOnce(&CommandBuffer) + Send>;
+ 
++/// The binary semaphore of [`CommandBuffer::signal_sync_file`]: signalled at the end of the
++/// command buffer, exported as a sync file once its submission has passed `vkQueueSubmit2`, and
++/// freed by the device's reaper once the command buffer retires and the file is taken.
++pub(crate) struct SyncFile {
++    pub(crate) semaphore: vk::Semaphore,
++    core: Arc<Core>,
++}
++
++impl Drop for SyncFile {
++    fn drop(&mut self) {
++        // The command buffer that signals the semaphore holds this until it retires, and the
++        // sync file, once taken, is the kernel's own: nothing names the semaphore any more.
++        self.core
++            .reaper
++            .give(crate::reaper::Job::Free(crate::reaper::Free::Semaphore(
++                self.semaphore,
++            )));
++    }
++}
++
+ /// The command buffer itself: what its handles, its queue's FIFO and the completion thread hold.
+ pub(crate) struct CbInner {
+     pub(crate) queue: Arc<QueueInner>,
+@@ -192,6 +212,13 @@ struct CbState {
+     /// Its mark in its queue's record for the fault report (`crate::fault::Recent`), from its
+     /// commit; 0 for one not written there.
+     recent: u64,
++    /// The sync file's semaphore ([`CommandBuffer::signal_sync_file`]), from the commit until
++    /// [`CommandBuffer::take_sync_file`] takes its file; the semaphore itself lives until the
++    /// command buffer retires (`kept_sync_file`).
++    sync_file: Option<Arc<SyncFile>>,
++    /// The semaphore kept to the retire after its file was taken, so that nothing frees it while
++    /// the GPU's signal is pending.
++    kept_sync_file: Option<Arc<SyncFile>>,
+ }
+ 
+ impl CbState {
+@@ -291,6 +318,10 @@ pub(crate) struct Building {
+     /// The drawables it presents, each with the consumer's semaphore its end signals
+     /// ([`CommandBuffer::present_drawable`]).
+     presents: Vec<(Texture, vk::Semaphore)>,
++    /// The sync-file semaphore its end signals ([`CommandBuffer::signal_sync_file`]): made at the
++    /// call, and the owner of the sync file's source once the submission has passed
++    /// `vkQueueSubmit2`.
++    sync_file: Option<Arc<SyncFile>>,
+     /// What its commands did to the heap placements with links they touched (`crate::alias`),
+     /// from the first such touch.
+     marks: Option<Box<Marks>>,
+@@ -414,8 +445,9 @@ impl Gpu {
+     }
+ 
+     /// Its last segment signals the consumer's semaphores: the command buffer presents drawables
+-    /// ([`CommandBuffer::present_drawable`]), and is scheduled once its submission has passed
+-    /// `vkQueueSubmit2`.
++    /// ([`CommandBuffer::present_drawable`]) or hands its completion on as a sync file
++    /// ([`CommandBuffer::signal_sync_file`]), and is scheduled once its submission has passed
++    /// `vkQueueSubmit2`: a sync file is taken only from a semaphore whose signal is submitted.
+     pub(crate) fn presents(&self) -> bool {
+         (self.segments.last()).is_some_and(|segment| !segment.binary.is_empty())
+     }
+@@ -554,6 +586,7 @@ impl CommandBuffer {
+                         vertex: Vec::new(),
+                         tally: Tally::default(),
+                         presents: Vec::new(),
++                        sync_file: None,
+                         marks: None,
+                     }),
+                     ended: None,
+@@ -562,6 +595,8 @@ impl CommandBuffer {
+                     stamps: None,
+                     waiters: 0,
+                     recent: 0,
++                    sync_file: None,
++                    kept_sync_file: None,
+                 }),
+                 changed: Condvar::new(),
+             }),
+@@ -694,6 +729,81 @@ impl CommandBuffer {
+         })
+     }
+ 
++    /// No Metal counterpart: has the command buffer's end signal a binary semaphore that
++    /// [`CommandBuffer::take_sync_file`] then exports as a sync file, a kernel fence the consumer
++    /// hands to another API (a compositor, an `AHardwareBuffer`'s consumer) so that it reads what
++    /// the command buffer wrote once the GPU has finished, with no CPU wait in between. Metal
++    /// hands such a fence out as `MTLSharedEvent` or not at all.
++    ///
++    /// Only where the device exports a sync file: it lists `VK_KHR_external_semaphore_fd` and
++    /// reports `SYNC_FD` exportable for a binary semaphore; [`Device::supports_sync_file`] says.
++    /// The command buffer's signal is submitted with its last segment, and the file is taken
++    /// after its submission has passed `vkQueueSubmit2`: from a scheduled handler of the command
++    /// buffer, which for one that signals a sync file runs from then, or after it.
++    ///
++    /// Err: [`Refusal::Committed`]; [`Refusal::NoSyncFile`] where the device exports none or the
++    /// command buffer already signals one; [`Error::Vulkan`] where the semaphore cannot be made.
++    #[cfg(unix)]
++    pub fn signal_sync_file(&self) -> Result<(), Error> {
++        self.building(|building| {
++            let core = building.device.core();
++            if core.exports.sync_file.is_none() || building.sync_file.is_some() {
++                return Err(Error::Refused(Refusal::NoSyncFile));
++            }
++            let mut export = vk::ExportSemaphoreCreateInfo::default()
++                .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
++            let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
++            // SAFETY: a valid create info, on the live device, whose extension is enabled.
++            let semaphore = unsafe { core.device.create_semaphore(&info, None) }
++                .map_err(Error::vulkan("vkCreateSemaphore"))?;
++            // Freed with the reaper's semaphore job, which lowers this gauge.
++            core.counters.rise(crate::counters::Gauge::Events);
++            building.sync_file = Some(Arc::new(SyncFile {
++                semaphore,
++                core: Arc::clone(core),
++            }));
++            Ok(())
++        })
++    }
++
++    /// No Metal counterpart: the sync file of [`CommandBuffer::signal_sync_file`], taken once:
++    /// a file descriptor that becomes readable (`poll`) when the command buffer's GPU work has
++    /// finished, which the caller owns. `None` where the GPU had already finished when it was
++    /// taken, so that no file is needed: the work is done.
++    ///
++    /// Call it from the command buffer's scheduled handler ([`add_scheduled_handler`]
++    /// (Self::add_scheduled_handler)), which runs once the submission has passed `vkQueueSubmit2`,
++    /// as Vulkan requires the signal to be submitted before its file is taken.
++    ///
++    /// Err: [`Refusal::NoSyncFile`] for a command buffer that does not signal one, or whose file
++    /// was taken; [`Error::Vulkan`] where the export fails (out of memory, a lost device).
++    #[cfg(unix)]
++    pub fn take_sync_file(&self) -> Result<Option<std::os::fd::OwnedFd>, Error> {
++        use std::os::fd::{FromRawFd, OwnedFd};
++        let file = {
++            let mut state = self.state();
++            let Some(file) = state.sync_file.take() else {
++                return Err(Error::Refused(Refusal::NoSyncFile));
++            };
++            // The command buffer keeps the semaphore until it retires: the GPU's signal may
++            // still be pending when the file is taken.
++            state.kept_sync_file = Some(Arc::clone(&file));
++            file
++        };
++        let Some(api) = &file.core.exports.sync_file else {
++            return Err(Error::Refused(Refusal::NoSyncFile));
++        };
++        let info = vk::SemaphoreGetFdInfoKHR::default()
++            .semaphore(file.semaphore)
++            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
++        // SAFETY: the semaphore's signal is submitted (the caller's contract), and exports
++        // SYNC_FD; the descriptor is a new one this call owns, or -1 for a signal already done.
++        let raw = unsafe { api.get_semaphore_fd(&info) }
++            .map_err(Error::vulkan("vkGetSemaphoreFdKHR"))?;
++        // SAFETY: `raw` is an open descriptor no one else owns.
++        Ok((raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) }))
++    }
++
+     /// `addScheduledHandler:`: runs on the submit thread once the command buffer is scheduled,
+     /// before its submission goes to the driver, or for one that ends without running once it
+     /// ends, before it retires. For one that presents a drawable
+@@ -828,8 +938,11 @@ impl CommandBuffer {
+             handlers,
+             stamps,
+             presents,
++            sync_file,
+             ..
+         } = building;
++        // The semaphore its end signals stays reachable for `take_sync_file`.
++        state.sync_file = sync_file;
+         state.times.kernel_start = times::host_time();
+         state.stamps = stamps;
+         // Its drawables are presented: the presentation engine's once it has run.
+@@ -1040,7 +1153,7 @@ impl CommandBuffer {
+     /// the device's last calibration of its clock against the host's
+     /// (`vkGetCalibratedTimestampsEXT`, read as the device starts and again at a completion once
+     /// 100 ms have passed since the last), and never later than the completion the runtime
+-    /// observed. 0 until it completes, and for one that ended with an error. One whose segments
++    /// observed. 0 without clock calibration, until it completes, or on error. One whose segments
+     /// hold no commands, no event wait and no event signal writes no timestamp: its start and end
+     /// are one time, the latest GPU end of its queue's command buffers before it, or its kernel
+     /// end where that is later, as Metal reports for a command buffer that does no work.
+@@ -1057,7 +1170,7 @@ impl CommandBuffer {
+     /// completion the runtime observed; their difference is the two timestamps' own span. The
+     /// uploads and copy-ins the runtime submits ahead of it are not in it
+     /// ([`Metrics::runtime_command_buffer_gpu_nanos`](crate::Metrics::runtime_command_buffer_gpu_nanos)).
+-    /// 0 until it completes, and for one that ended with an error; its start time for one that
++    /// 0 without clock calibration, until it completes, or on error; its start time for one that
+     /// writes no timestamp.
+     pub fn gpu_end_time(&self) -> u64 {
+         self.state().times.gpu_end
+@@ -1164,7 +1277,11 @@ impl Building {
+             return Ok(());
+         }
+         if self.last().command.is_none() {
+-            if self.started && self.stamps.is_none() && self.presents.is_empty() {
++            if self.started
++                && self.stamps.is_none()
++                && self.presents.is_empty()
++                && self.sync_file.is_none()
++            {
+                 return self.close(&[], None);
+             }
+             self.begin()?;
+@@ -1172,7 +1289,9 @@ impl Building {
+         let moves: Vec<vk::ImageMemoryBarrier2<'static>> = (self.presents.iter())
+             .map(|(drawable, _)| drawable.present_barrier())
+             .collect();
+-        let ready: Vec<vk::Semaphore> = self.presents.iter().map(|&(_, ready)| ready).collect();
++        let mut ready: Vec<vk::Semaphore> =
++            self.presents.iter().map(|&(_, ready)| ready).collect();
++        ready.extend(self.sync_file.iter().map(|file| file.semaphore));
+         self.last().binary = ready;
+         let end = self.stamps;
+         self.close(&moves, end)
+@@ -1181,7 +1300,7 @@ impl Building {
+     /// Nothing for the GPU: no segment holds commands, a wait or a signal, and no drawable is
+     /// presented.
+     fn nothing_for_gpu(&self) -> bool {
+-        self.gpu.is_empty() && self.presents.is_empty()
++        self.gpu.is_empty() && self.presents.is_empty() && self.sync_file.is_none()
+     }
+ 
+     /// Begins the last segment's command buffer. The command buffer's first takes its pair of
+@@ -2203,15 +2322,15 @@ pub(crate) fn retire(
+         gpu_times,
+         round,
+         spans,
+-        expects,
++        expected_run,
+     } = completion;
+     // Where its retirement begins, the step before its handlers (`Round::steps`): one clock read.
+     let retiring = times::host_time();
+     // Its own GPU run, by its timestamps, sets what its queue expects of the next
+     // (`QueueInner::expected_run`, which bounds the groups `submit.rs` joins), now or as its
+-    // submission's last retires (`Completion::expects`).
+-    if let (true, Some((start, end))) = (expects, gpu_times) {
+-        inner.queue.ran(end.saturating_sub(start));
++    // submission's last retires (`Completion::expected_run`).
++    if let Some(run) = expected_run {
++        inner.queue.ran(run);
+     }
+     // The GPU's writes to Shared memory are the host's before anything tells it the command buffer
+     // completed: its status, a wait for it, its handlers (`crate::coherence`). Settled while it
+@@ -2231,10 +2350,11 @@ pub(crate) fn retire(
+         // One with nothing for the GPU, as Metal reports it: its start and end equal, at its
+         // queue's previous command buffer's end or its own kernel end, whichever is later.
+         let gpu_times = gpu_times.or_else(|| {
+-            (error.is_none() && nothing_for_the_gpu(&gpu.segments)).then(|| {
+-                let at = (inner.queue.last_end.load(Relaxed)).max(state.times.kernel_end);
+-                (at, at)
+-            })
++            (core.calibrated.is_some() && error.is_none() && nothing_for_the_gpu(&gpu.segments))
++                .then(|| {
++                    let at = (inner.queue.last_end.load(Relaxed)).max(state.times.kernel_end);
++                    (at, at)
++                })
+         });
+         if let Some((start, end)) = gpu_times {
+             state.times.gpu_start = start;
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 638cbd9eeb0cd19b3c9f8e8156009d7247fe6a54..ab400efaa1d4df8e8c9262e3fa9a5c3310ef8fd3 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -132,7 +132,7 @@ struct Retiree {
+     held: Option<u64>,
+     /// Its submission's progress value. A member of a group sent member by member that retires
+     /// before it, at a value of its own, feeds its queue's expected run only as that value
+-    /// retires, as it would with one signal for the group ([`Completion::expects`]).
++    /// retires, as it would with one signal for the group ([`Completion::expected_run`]).
+     last: u64,
+     /// In flight at a loss ([`Retiree::lost`]): nothing of it is read.
+     lost: bool,
+@@ -671,11 +671,11 @@ pub(crate) struct Completion<'a> {
+     pub(crate) gpu_times: Option<(u64, u64)>,
+     pub(crate) round: &'a Round,
+     pub(crate) spans: &'a Spans,
+-    /// Whether its GPU run feeds its queue's expected run as it retires (`QueueInner::ran`): not
++    /// Its measured duration, if it feeds its queue's expected run as it retires (`QueueInner::ran`): not
+     /// for a member that completes before its submission's last, whose run the completion thread
+     /// feeds as the last retires. So the join, the unseen joins and the parting of the groups
+     /// the submit thread forms read the same runs, at the same points, as with one signal.
+-    pub(crate) expects: bool,
++    pub(crate) expected_run: Option<u64>,
+ }
+ 
+ /// What a round of the completion thread saw of the progress semaphore.
+@@ -720,7 +720,7 @@ pub(crate) fn run(core: Arc<Core>) {
+     let mut gapped = 0;
+     // The GPU runs of the members of a group sent member by member that retired before its last,
+     // in their order, with their queues: each feeds its queue's expected run as the last retires
+-    // (`Completion::expects`). No other submission's retirees come between, its values being
++    // (`Completion::expected_run`). No other submission's retirees come between, its values being
+     // consecutive.
+     let mut deferred: Vec<(Arc<QueueInner>, u64)> = Vec::new();
+     // The latest GPU spans retired, on the host clock, under which a command buffer's span from
+@@ -863,7 +863,8 @@ pub(crate) fn run(core: Arc<Core>) {
+                 retire.iter().map(|retiree| retiree.stamps(&core)).collect();
+             let stamped = times::host_time();
+             let mut calibrated = stamped;
+-            if stamps.iter().any(Option::is_some)
++            if core.calibrated.is_some()
++                && stamps.iter().any(Option::is_some)
+                 && calibration.is_none_or(|last| {
+                     stamped.saturating_sub(last.host()) >= times::CALIBRATION_PERIOD
+                 })
+@@ -897,21 +898,20 @@ pub(crate) fn run(core: Arc<Core>) {
+                 let times = stamps
+                     .zip(calibration.as_mut())
+                     .map(|(stamps, calibration)| calibration.place(&core.ticks, stamps, seen));
++                let run = stamps.map(|(start, end)| core.ticks.span(start, end));
+                 let early = retiree.value < retiree.last;
+                 if !early {
+                     for (queue, run) in deferred.drain(..) {
+                         queue.ran(run);
+                     }
+-                } else if let (Item::Command { cb, .. }, Some((start, end))) =
+-                    (&retiree.item, times)
+-                {
+-                    deferred.push((cb.queue.clone(), end.saturating_sub(start)));
++                } else if let (Item::Command { cb, .. }, Some(run)) = (&retiree.item, run) {
++                    deferred.push((cb.queue.clone(), run));
+                 }
+                 let completion = Completion {
+                     gpu_times: times,
+                     round: &round,
+                     spans: &spans,
+-                    expects: !early,
++                    expected_run: run.filter(|_| !early),
+                 };
+                 // Its GPU span joins those the later ones' spans lie under: a command buffer's as
+                 // placed, an upload's or a copy-in's by the calibration as it stands.
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f478101a9 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..90e0e84853daed05cf9c7cfe35312a858a54b4c4 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -266,16 +266,24 @@ pub(crate) struct Core {
@@ -192,7 +530,29 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..400810337c1bb47afed02e97d836d61f
              render_passes,
              fault,
              mesh,
-@@ -2031,6 +2050,14 @@ impl Core {
+@@ -1109,6 +1128,21 @@ impl Device {
+         true
+     }
+ 
++    /// No Metal counterpart: whether the device hands a command buffer's completion on as a sync
++    /// file ([`CommandBuffer::signal_sync_file`](crate::CommandBuffer::signal_sync_file)): it
++    /// lists `VK_KHR_external_semaphore_fd` and reports `SYNC_FD` exportable for a binary
++    /// semaphore. Decided by Vulkan's queries alone; always false off Unix.
++    pub fn supports_sync_file(&self) -> bool {
++        #[cfg(unix)]
++        {
++            self.shared.core.exports.sync_file.is_some()
++        }
++        #[cfg(not(unix))]
++        {
++            false
++        }
++    }
++
+     /// `hasUnifiedMemory`: true where Vulkan's device type is integrated or CPU, false for a
+     /// discrete or virtual GPU. On a discrete GPU, `Shared` memory is system memory the GPU reads
+     /// across its bus, as on a Mac with a discrete GPU, and a Shared heap's texture is an image of
+@@ -2031,6 +2065,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -386,6 +746,96 @@ index 0000000000000000000000000000000000000000..f8ade4557d1f1d95ffbc459c03516329
 +pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, i32> {
 +    Ok(call())
 +}
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 48d3e56a0b758748860648612faf195f29914136..36f1f0ad684800758607e6d39a07f815b9a6885b 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -1083,6 +1083,14 @@ pub enum Refusal {
+     ///
+     /// Basis: ours (only a swapchain's image is acquired and presented).
+     NotDrawable,
++    /// [`CommandBuffer::signal_sync_file`](crate::CommandBuffer::signal_sync_file) on a device
++    /// that exports no sync file (it lacks `VK_KHR_external_semaphore_fd`, or reports `SYNC_FD`
++    /// not exportable for a binary semaphore) or for a command buffer that already signals one;
++    /// [`CommandBuffer::take_sync_file`](crate::CommandBuffer::take_sync_file) for a command
++    /// buffer that signals none, or whose file was taken.
++    ///
++    /// Basis: ours (Metal hands no sync file out).
++    NoSyncFile,
+     /// [`Texture::drawable_acquired`](crate::Texture::drawable_acquired) of a drawable acquired
+     /// and not presented since.
+     ///
+@@ -3486,6 +3494,9 @@ impl fmt::Display for Refusal {
+                 "the swapchain's images lack usage {missing:#x} the drawable's texture takes"
+             ),
+             Refusal::NotDrawable => f.write_str("the texture is not over a swapchain's image"),
++            Refusal::NoSyncFile => f.write_str(
++                "the device exports no sync file, or the command buffer signals none or its file was taken",
++            ),
+             Refusal::DrawableAcquired => {
+                 f.write_str("the drawable is acquired and not presented since")
+             }
+diff --git a/crates/metal2vulkan-runtime/src/error/basis.rs b/crates/metal2vulkan-runtime/src/error/basis.rs
+index 60b31db3bfcbb5a71b119b7083322310d594b945..fc82a15a2c0fa4b0378d5e7b2c82e0aa086419d3 100644
+--- a/crates/metal2vulkan-runtime/src/error/basis.rs
++++ b/crates/metal2vulkan-runtime/src/error/basis.rs
+@@ -20,6 +20,7 @@ impl Refusal {
+             Refusal::ZeroRangePastBlock { .. } => RefusalBasis::Ours,
+             Refusal::ZeroRangeShared { .. } => RefusalBasis::Ours,
+             Refusal::NotExported { .. } => RefusalBasis::Ours,
++            Refusal::NoSyncFile => RefusalBasis::Ours,
+             Refusal::SurfacePlanes { .. } => RefusalBasis::Ours,
+             Refusal::ModifiedRange { .. } => RefusalBasis::Ours,
+             Refusal::Committed => RefusalBasis::MetalDocumented,
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index 7fc467777818a6d3c9f35e1df6a56481dcd73e81..44562f2991e425796aa538cfc78cc1231f23fc4c 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -107,6 +107,10 @@ pub(crate) struct Exports {
+     /// `VK_KHR_external_memory_fd`, where it is enabled.
+     #[cfg(unix)]
+     fd: Option<ash::khr::external_memory_fd::Device>,
++    /// `VK_KHR_external_semaphore_fd`, where it is enabled and the device exports a binary
++    /// semaphore's signal as a sync file ([`CommandBuffer::signal_sync_file`](crate::CommandBuffer::signal_sync_file)).
++    #[cfg(unix)]
++    pub(crate) sync_file: Option<ash::khr::external_semaphore_fd::Device>,
+     /// `VK_KHR_external_memory_win32`, where it is enabled.
+     #[cfg(windows)]
+     win32: Option<ash::khr::external_memory_win32::Device>,
+@@ -127,6 +131,23 @@ impl Exports {
+         extensions: &[&CStr],
+     ) -> Exports {
+         let enabled = |name: &CStr| extensions.contains(&name);
++        // Whether the device exports a binary semaphore's signal as a sync file.
++        #[cfg(unix)]
++        let sync_file_exportable = || {
++            let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
++                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
++            let mut properties = vk::ExternalSemaphoreProperties::default();
++            // SAFETY: the caller's.
++            unsafe {
++                instance.get_physical_device_external_semaphore_properties(
++                    physical,
++                    &info,
++                    &mut properties,
++                )
++            };
++            (properties.external_semaphore_features)
++                .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
++        };
+         let exportable = |handle: ExportHandle| {
+             let info = vk::PhysicalDeviceExternalBufferInfo::default()
+                 .usage(floor::BUFFER_USAGE)
+@@ -160,6 +181,9 @@ impl Exports {
+             #[cfg(unix)]
+             fd: enabled(ash::khr::external_memory_fd::NAME)
+                 .then(|| ash::khr::external_memory_fd::Device::new(instance, device)),
++            #[cfg(unix)]
++            sync_file: (enabled(ash::khr::external_semaphore_fd::NAME) && sync_file_exportable())
++                .then(|| ash::khr::external_semaphore_fd::Device::new(instance, device)),
+             #[cfg(windows)]
+             win32: enabled(ash::khr::external_memory_win32::NAME)
+                 .then(|| ash::khr::external_memory_win32::Device::new(instance, device)),
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
 index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb914911353 100644
 --- a/crates/metal2vulkan-runtime/src/fill.rs
@@ -469,7 +919,7 @@ index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb9
          if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
              device.cmd_copy_buffer(command, zeros, buffer, &copies);
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72db558d955 100644
+index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..200d0afa535806798ac2c0236d2339bc3c04e5c4 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -31,10 +31,17 @@ pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enume
@@ -491,7 +941,24 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
  /// No Metal counterpart: the time domains the floor requires the device to calibrate together: its
  /// own clock, and the host clock of [`host_time`](crate::host_time)
  /// ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
-@@ -152,6 +159,15 @@ const _: () = {
+@@ -56,6 +63,8 @@ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
+ /// the dma-buf's again, an NT handle's, and the foreign queue family a dma-buf's ownership
+ /// transfers name, and the DRM format modifier, through which a dma-buf's surface lies in place
+ /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)), and
++/// `VK_KHR_external_semaphore_fd`, through which a command buffer's completion is handed to
++/// another API as a sync file ([`CommandBuffer::signal_sync_file`](crate::CommandBuffer::signal_sync_file)), and
+ /// `VK_NV_linear_color_attachment`, with its `linearColorAttachment` feature where the device
+ /// reports it, through which an opaque handle's surface plane whose `LINEAR` tiling renders only
+ /// as a linear colour attachment lies in place, `VK_EXT_device_fault`, with its `deviceFault`
+@@ -81,6 +90,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+     ash::ext::external_memory_host::NAME,
+     ash::khr::external_memory_fd::NAME,
+     ash::ext::external_memory_dma_buf::NAME,
++    ash::khr::external_semaphore_fd::NAME,
+     ash::khr::external_memory_win32::NAME,
+     ash::ext::queue_family_foreign::NAME,
+     ash::ext::image_drm_format_modifier::NAME,
+@@ -152,6 +162,15 @@ const _: () = {
  /// (`Capabilities::feedback_loop`).
  pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback_loop_layout::NAME];
  
@@ -507,7 +974,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
  /// The device extension of a sampler's border colour through a view's component mapping
  /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
  /// which no feature is enabled: device creation enables both, with the border swizzle's two
-@@ -441,6 +457,10 @@ pub struct Features {
+@@ -441,6 +460,10 @@ pub struct Features {
      /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
      /// device lists one of them, and then only the step-rate feature.
      pub divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'static>,
@@ -518,7 +985,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
      /// `VkPhysicalDeviceBorderColorSwizzleFeaturesEXT`, of `VK_EXT_border_color_swizzle`: read
      /// where the device lists it, and enabled, both features, where it reports
      /// `borderColorSwizzleFromImage` ([`BORDER_SWIZZLE_EXTENSIONS`]).
-@@ -525,6 +545,9 @@ macro_rules! feature {
+@@ -525,6 +548,9 @@ macro_rules! feature {
      (@structure divisor) => {
          "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
      };
@@ -528,7 +995,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
      (@structure border_swizzle) => {
          "VkPhysicalDeviceBorderColorSwizzleFeaturesEXT"
      };
-@@ -844,6 +867,13 @@ pub(crate) const PIXEL_INTERLOCK: &[Feature] =
+@@ -844,6 +870,13 @@ pub(crate) const PIXEL_INTERLOCK: &[Feature] =
  pub(crate) const BARYCENTRICS: &[Feature] =
      &[feature!(barycentric.fragment_shader_barycentric => FragmentShaderBarycentric)];
  
@@ -542,7 +1009,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
  /// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
  /// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
  /// `borderColorSwizzle` of a device that lists it), and neither otherwise. No answer chooses a
-@@ -1067,9 +1097,6 @@ pub enum Missing {
+@@ -1067,9 +1100,6 @@ pub enum Missing {
          /// lists: Vulkan answers which types a buffer can use only for a created device.
          offered: String,
      },
@@ -552,7 +1019,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
      /// The layout of one of the runtime's descriptor sets, `set` 0 (empty) or 1 (the texture and
      /// sampler arrays), which `vkGetDescriptorSetLayoutSupport` reports unsupported. Vulkan
      /// answers it only for a created device, so `Device::new` asks it, and
-@@ -1102,7 +1129,6 @@ impl fmt::Display for Missing {
+@@ -1102,7 +1132,6 @@ impl fmt::Display for Missing {
                  f,
                  "a memory type with {flags} for buffers (the device offers buffers: {offered})"
              ),
@@ -560,7 +1027,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
              Missing::SetLayout { set } => write!(
                  f,
                  "support for descriptor set {set}'s layout (vkGetDescriptorSetLayoutSupport)"
-@@ -1147,6 +1173,10 @@ impl std::error::Error for BelowFloor {}
+@@ -1147,6 +1176,10 @@ impl std::error::Error for BelowFloor {}
  /// `Debug` prints the answers, the extensions and the queue family, and leaves out the feature
  /// structures and the memory properties.
  pub struct Capabilities {
@@ -571,7 +1038,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
      /// `shaderFloat16`: `half` arithmetic in 16 bits.
      pub float16: bool,
      /// `shaderStorageImageReadWithoutFormat`: storage-image reads without a declared format, on
-@@ -1180,6 +1210,12 @@ pub struct Capabilities {
+@@ -1180,6 +1213,12 @@ pub struct Capabilities {
      /// whose functions can read a texture take. Where it does not hold, a draw reads through a
      /// copy of the image, and every pass renders through a render pass object.
      pub feedback_loop: bool,
@@ -584,7 +1051,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
      /// The features device creation enables: every one the floor requires, each of the optional,
      /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
      /// and fault-report ones the device reports, the attachment-read ones where
-@@ -1337,6 +1373,7 @@ unsafe fn query(
+@@ -1337,6 +1376,7 @@ unsafe fn query(
          let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
          let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
              || listed(ash::ext::vertex_attribute_divisor::NAME);
@@ -592,7 +1059,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
          let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
          let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
          let fault_listed = listed(ash::ext::device_fault::NAME);
-@@ -1361,6 +1398,7 @@ unsafe fn query(
+@@ -1361,6 +1401,7 @@ unsafe fn query(
              portability,
              feedback_loop,
              divisor,
@@ -600,7 +1067,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
              border_swizzle,
              linear_attachment,
              fault,
-@@ -1403,6 +1441,9 @@ unsafe fn query(
+@@ -1403,6 +1444,9 @@ unsafe fn query(
          if divisor_listed {
              features = features.push_next(&mut *divisor);
          }
@@ -610,7 +1077,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
          if border_swizzle_listed {
              features = features.push_next(&mut *border_swizzle);
          }
-@@ -1447,6 +1488,7 @@ unsafe fn query(
+@@ -1447,6 +1491,7 @@ unsafe fn query(
          portability.p_next = std::ptr::null_mut();
          feedback_loop.p_next = std::ptr::null_mut();
          divisor.p_next = std::ptr::null_mut();
@@ -618,7 +1085,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
          border_swizzle.p_next = std::ptr::null_mut();
          linear_attachment.p_next = std::ptr::null_mut();
          fault.p_next = std::ptr::null_mut();
-@@ -1533,11 +1575,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -1533,11 +1578,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
      if let Err(lacking) = choose(&device.memory, u32::MAX) {
          missing.extend(lacking);
      }
@@ -637,7 +1104,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
      let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
          return Err(BelowFloor { missing });
      };
-@@ -1563,6 +1607,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -1563,6 +1610,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
              *(feature.field)(&mut features) = vk::TRUE;
          }
      }
@@ -651,7 +1118,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
      let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
          && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
      if border_swizzle {
-@@ -1621,6 +1672,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -1621,6 +1675,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
          texel_offset_operand: features.maintenance8.maintenance8 == vk::TRUE,
          attachment_reads,
          feedback_loop,
@@ -660,7 +1127,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
          features,
          extensions: DEVICE_EXTENSIONS
              .iter()
-@@ -1629,7 +1682,9 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+@@ -1629,7 +1685,9 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
                      .iter()
                      .filter(|&&extension| listed(extension)),
              )
@@ -670,7 +1137,7 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..c36f18bec5cc86a4968910a39576f72d
              .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
              .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
              .chain(
-@@ -1921,16 +1976,3 @@ pub(crate) fn vulkan_name(member: &str) -> String {
+@@ -1921,16 +1979,3 @@ pub(crate) fn vulkan_name(member: &str) -> String {
      }
      name
  }
@@ -1635,45 +2102,6 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
      })
  }
  
-diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
-index b2841d6d4ac3aaa08d4a1d5b0697ab89fc1b9d88..61d752ad83a19ae20f8b30df5b98e22a6d828351 100644
---- a/crates/metal2vulkan-runtime/src/times.rs
-+++ b/crates/metal2vulkan-runtime/src/times.rs
-@@ -178,16 +178,19 @@ pub(crate) struct Calibration {
- }
- 
- impl Calibration {
--    /// Reads the two clocks in one call, or None where the call fails.
-+    /// Reads the two clocks in one call, or None where the call fails or the device does not
-+    /// calibrate (`floor::Capabilities::calibrates`).
-     pub(crate) fn read(core: &Core) -> Option<Calibration> {
-+        let calibrated = core.calibrated.as_ref()?;
-         let infos = [
-             vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
-             vk::CalibratedTimestampInfoKHR::default().time_domain(HOST_DOMAIN),
-         ];
-         // The call's own time, counted with it (`Metrics::calibrations`): two clock reads.
-         let began = host_time();
--        // SAFETY: the device enables the extension (the floor's), and calibrates both domains.
--        let read = unsafe { core.calibrated.get_calibrated_timestamps(&infos) };
-+        // SAFETY: the device enables the extension where `calibrated` is there, and calibrates
-+        // both domains.
-+        let read = unsafe { calibrated.get_calibrated_timestamps(&infos) };
-         core.counters.calibrated(host_time().saturating_sub(began));
-         let (values, _) = read.ok()?;
-         let host = host_nanos(values[1])?;
-diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
-index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..19d8250858adcc0767c076e9576f4fbdc698d9bb 100644
---- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
-+++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
-@@ -1121,7 +1121,6 @@
-       "extensions": {
-         "VK_KHR_swapchain": 1,
-         "VK_EXT_robustness2": 1,
--        "VK_EXT_calibrated_timestamps": 1,
-         "VK_EXT_line_rasterization": 1
-       },
-       "features": {
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
 index b47f824f56d0ebb5174aa571c8bcfbf1de880d59..da427cd13e8d0c1de523cac6d5960ed83ca3afa2 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
@@ -2387,3 +2815,54 @@ index 484a82d2ea00e964b619bb7758c33682fc7ecc19..c2ca3f34fcd95ef990d235e90046cea1
  /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
  /// (`exf_fetch_blend`'s `float4`, read whole into its blend) builds on every committed profile
  /// with the attachment feedback loop: the function pushes the attachment's set-2 element
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index b2841d6d4ac3aaa08d4a1d5b0697ab89fc1b9d88..61d752ad83a19ae20f8b30df5b98e22a6d828351 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -178,16 +178,19 @@ pub(crate) struct Calibration {
+ }
+ 
+ impl Calibration {
+-    /// Reads the two clocks in one call, or None where the call fails.
++    /// Reads the two clocks in one call, or None where the call fails or the device does not
++    /// calibrate (`floor::Capabilities::calibrates`).
+     pub(crate) fn read(core: &Core) -> Option<Calibration> {
++        let calibrated = core.calibrated.as_ref()?;
+         let infos = [
+             vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+             vk::CalibratedTimestampInfoKHR::default().time_domain(HOST_DOMAIN),
+         ];
+         // The call's own time, counted with it (`Metrics::calibrations`): two clock reads.
+         let began = host_time();
+-        // SAFETY: the device enables the extension (the floor's), and calibrates both domains.
+-        let read = unsafe { core.calibrated.get_calibrated_timestamps(&infos) };
++        // SAFETY: the device enables the extension where `calibrated` is there, and calibrates
++        // both domains.
++        let read = unsafe { calibrated.get_calibrated_timestamps(&infos) };
+         core.counters.calibrated(host_time().saturating_sub(began));
+         let (values, _) = read.ok()?;
+         let host = host_nanos(values[1])?;
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..19d8250858adcc0767c076e9576f4fbdc698d9bb 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1121,7 +1121,6 @@
+       "extensions": {
+         "VK_KHR_swapchain": 1,
+         "VK_EXT_robustness2": 1,
+-        "VK_EXT_calibrated_timestamps": 1,
+         "VK_EXT_line_rasterization": 1
+       },
+       "features": {
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index 6a687a73166c0ac1629b7c3aa70f6921dfbc5271..102aa0672cb98ae06f4dd7404a644875b826e7a3 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -602,6 +602,7 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Refusal::DrawableDescriptor`: `crates/metal2vulkan-runtime/src/texture.rs (new_drawable_texture)`
+ - `rt:Refusal::DrawableFormat`: `crates/metal2vulkan-runtime/src/texture.rs (new_drawable_texture)`
+ - `rt:Refusal::DrawableUsage`: `crates/metal2vulkan-runtime/src/texture.rs (new_drawable_texture)`
++- `rt:Refusal::NoSyncFile`: `crates/metal2vulkan-runtime/src/command.rs (signal_sync_file)`; `crates/metal2vulkan-runtime/src/command.rs (take_sync_file)`
+ - `rt:Refusal::NotDrawable`: `crates/metal2vulkan-runtime/src/texture.rs (drawable_acquired)`; `crates/metal2vulkan-runtime/src/texture.rs (present_turn)`
+ - `rt:Refusal::DrawableAcquired`: `crates/metal2vulkan-runtime/src/texture.rs (drawable_acquired)`
+ - `rt:Refusal::DrawableNotAcquired`: `crates/metal2vulkan-runtime/src/texture.rs (present_turn)`

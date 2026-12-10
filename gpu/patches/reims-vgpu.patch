@@ -27,10 +27,10 @@ index f19dfe6164a233336374db500af2290f4e9fab7e..e5725f9fa89db1de0f1b416199893d84
  tikv-jemallocator.workspace = true
  
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
-index 03da47ffe85780149cbc3eede656cad1b8dfbb76..014e156e3c563899407505e82f047007af124eab 100644
+index 03da47ffe85780149cbc3eede656cad1b8dfbb76..f68676989d9536b3128de38ebfab2b65b064846f 100644
 --- a/crates/reims-vgpu-c/include/reims_vgpu.h
 +++ b/crates/reims-vgpu-c/include/reims_vgpu.h
-@@ -750,6 +750,38 @@ extern "C" {
+@@ -750,6 +750,63 @@ extern "C" {
  // library does not define. Any thread, inside any callback.
  const char *rvg_status_message(RvgStatus status);
  
@@ -65,6 +65,31 @@ index 03da47ffe85780149cbc3eede656cad1b8dfbb76..014e156e3c563899407505e82f047007
 +// # Safety
 +// `a_native_window` is NULL or a live ANativeWindow.
 +void rvg_android_set_native_window(void *a_native_window);
++
++// On Android, gives the library buffers to draw the device's display into in place of a window,
++// with no Vulkan surface and no copy: `count` dma-bufs (`fds[i]`, duplicated by the library) of
++// `width` by `height` pixels, R8G8B8A8, `strides[i]` bytes a row. The display's next device
++// draws into the buffer `acquire(ctx)` names (a negative number: none is free, tried again
++// shortly) and calls `frame(ctx, index, sync_fd)` once the draw is submitted, `sync_fd` a file
++// that signals when the GPU has finished it (owned by the callee), -1 where it has, -2 where the
++// draw never ran. `count` 0 takes back what was given. Returns false where the arguments are
++// unusable. Where the GPU cannot import the buffers or export a sync file, the device's window
++// takes the swapchain path of rvg_android_set_native_window, if one was given.
++//
++// On any other OS it does nothing and returns false. Calls back: `acquire` on the window's
++// render thread, `frame` on the runtime's submit thread, which it must not hold up.
++//
++// # Safety
++// `fds` and `strides` point to `count` values, each fd a live dma-buf; `ctx` and the callbacks
++// are usable from any thread until the device is released.
++bool rvg_android_set_buffer_target(uint32_t width,
++                                   uint32_t height,
++                                   uint32_t count,
++                                   const int32_t *fds,
++                                   const uint32_t *strides,
++                                   void *ctx,
++                                   int32_t (*acquire)(void *ctx),
++                                   void (*frame)(void *ctx, int32_t index, int32_t sync_fd));
 +
  // A new graphics device, its region mapped and zeroed, its threads started, with a window for
  // each display where the config gives them. Its config and window configs are read, with their
@@ -115,7 +140,7 @@ index 6e47efcc15a42875581b7e0e21708b2f4ecc3412..bfdd0480a9fa48509de238b6cf0cbbaa
  ))]
  #[global_allocator]
 diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
-index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc77b6e0a7 100644
+index 187d13418ff4a71723487ce16353c579dc13114b..704198a9a634535a9092212467f5b3189956e5bb 100644
 --- a/crates/reims-vgpu-c/src/window.rs
 +++ b/crates/reims-vgpu-c/src/window.rs
 @@ -4,6 +4,9 @@
@@ -128,7 +153,7 @@ index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc
  
  use std::ffi::c_void;
  use std::sync::Arc;
-@@ -305,5 +308,54 @@ pub(crate) fn window_callbacks(t: &Arc<Table>, c: &RvgWindowCallbacks) -> Window
+@@ -305,5 +308,128 @@ pub(crate) fn window_callbacks(t: &Arc<Table>, c: &RvgWindowCallbacks) -> Window
      }
  }
  
@@ -178,6 +203,80 @@ index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc
 +    ffi::export(|| {
 +        // SAFETY: the caller's contract.
 +        unsafe { set_native_window(a_native_window) };
++    })
++}
++
++/// On Android, gives the library buffers to draw the device's display into in place of a window,
++/// with no Vulkan surface and no copy: `count` dma-bufs (`fds[i]`, duplicated by the library) of
++/// `width` by `height` pixels, R8G8B8A8, `strides[i]` bytes a row. The display's next device
++/// draws into the buffer `acquire(ctx)` names (a negative number: none is free, tried again
++/// shortly) and calls `frame(ctx, index, sync_fd)` once the draw is submitted, `sync_fd` a file
++/// that signals when the GPU has finished it (owned by the callee), -1 where it has, -2 where the
++/// draw never ran. `count` 0 takes back what was given. Returns false where the arguments are
++/// unusable. Where the GPU cannot import the buffers or export a sync file, the device's window
++/// takes the swapchain path of rvg_android_set_native_window, if one was given.
++///
++/// On any other OS it does nothing and returns false. Calls back: `acquire` on the window's
++/// render thread, `frame` on the runtime's submit thread, which it must not hold up.
++///
++/// # Safety
++/// `fds` and `strides` point to `count` values, each fd a live dma-buf; `ctx` and the callbacks
++/// are usable from any thread until the device is released.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_android_set_buffer_target(
++    width: u32,
++    height: u32,
++    count: u32,
++    fds: *const i32,
++    strides: *const u32,
++    ctx: *mut c_void,
++    acquire: Option<extern "C" fn(ctx: *mut c_void) -> i32>,
++    frame: Option<extern "C" fn(ctx: *mut c_void, index: i32, sync_fd: i32)>,
++) -> bool {
++    ffi::export(|| {
++        #[cfg(target_os = "android")]
++        {
++            use std::os::fd::BorrowedFd;
++            if count == 0 {
++                reims_vgpu::set_android_buffer_target(None);
++                return true;
++            }
++            let (Some(acquire), Some(frame)) = (acquire, frame) else {
++                return false;
++            };
++            if fds.is_null() || strides.is_null() || width == 0 || height == 0 {
++                return false;
++            }
++            // SAFETY: the caller's contract: `count` values each.
++            let (fds, strides) = unsafe {
++                (
++                    std::slice::from_raw_parts(fds, count as usize),
++                    std::slice::from_raw_parts(strides, count as usize),
++                )
++            };
++            let mut buffers = Vec::with_capacity(fds.len());
++            for (&fd, &stride) in fds.iter().zip(strides) {
++                // SAFETY: the caller's: a live fd, borrowed only to duplicate it.
++                let Ok(fd) = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned() else {
++                    return false;
++                };
++                buffers.push(reims_vgpu::TargetBuffer { fd, stride });
++            }
++            reims_vgpu::set_android_buffer_target(Some(reims_vgpu::BufferTarget {
++                width,
++                height,
++                buffers,
++                ctx,
++                acquire,
++                frame,
++            }));
++            true
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            let _ = (width, height, count, fds, strides, ctx, acquire, frame);
++            false
++        }
 +    })
 +}
 +
@@ -901,6 +1000,20 @@ index 7477f8adb5dc1dd6134519657285bd5543786e80..6de7cf8ff2e6dbe34f58860ca74472a3
  libc.workspace = true
  
  # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
+diff --git a/crates/reims-vgpu-vulkan/build.rs b/crates/reims-vgpu-vulkan/build.rs
+index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..5b00c85784debecd448d2cef2bb9421126a4050e 100644
+--- a/crates/reims-vgpu-vulkan/build.rs
++++ b/crates/reims-vgpu-vulkan/build.rs
+@@ -239,7 +239,8 @@ fn main() -> Result<(), String> {
+     }
+     write_record(&steps, &out.join(RECORD))?;
+     let dir = std::env::var_os("RVG_METALLIB_DIR");
+-    if !cfg!(target_os = "macos") {
++    // Android consumes the same checked, portable AIR as Linux, including on a Mac host.
++    if !cfg!(target_os = "macos") || var("CARGO_CFG_TARGET_OS")? == "android" {
+         let dir = dir.map_or_else(|| manifest.join(COMMITTED), PathBuf::from);
+         return copy_checked(&steps, &dir, &out);
+     }
 diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
 index 533176a3e81c79c492aae1baf44d66deb1f80309..bedce006e928deabdff22b3f6691574c50318a35 100644
 --- a/crates/reims-vgpu-vulkan/src/answer.rs
@@ -1497,7 +1610,7 @@ index abf4d60f458caf63e727853331bf8da7fa6af9a9..a83f7298190bf72530b215ccd0dee39c
  pub use buffer::{KnownBlocks, RestoreFence, RtBuffer, import_known, pages_memory_kind};
  pub use command::RtCommandBuffer;
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a325020c3df16 100644
+index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..b6e9d388b0b0ea1f54d723f075585163d1a2e1b5 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 @@ -1744,7 +1744,7 @@ pub(super) fn import_pages(
@@ -1725,7 +1838,47 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
  thread_local! {
      /// Whether this thread's imports find the host making no dma-buf of their pages (the tests').
      static HOST_MAKES_NO_DMA_BUF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-@@ -2755,7 +2755,7 @@ const KIND_ONLY_WHYS: [&str; 8] = [
+@@ -2567,6 +2567,39 @@ pub fn import_known(
+     Some((block, offset, at.saturating_add(offset)))
+ }
+ 
++/// A Shared buffer over the `length` bytes of the dma-buf `fd`, rt's import of it
++/// (`Device::import_dma_buf`) with a buffer over the whole block: the memory of an
++/// `AHardwareBuffer` the host allocated, which a texture over the buffer is drawn into in place
++/// and the compositor then reads with no copy (`reims-vgpu`'s `graphics::ahb_display`). rt's rules
++/// for a dma-buf apply: refused where the device's Shared type is not host-coherent or the fd's
++/// query offers no type it takes. `deallocator` runs once rt has freed the import. `None` where
++/// rt refuses it, counted.
++#[cfg(unix)]
++pub fn over_dma_buf(
++    device: &RtObj<RtDevice>,
++    fd: std::os::fd::OwnedFd,
++    length: u64,
++    deallocator: Option<Box<dyn FnOnce() + Send>>,
++) -> Option<RtObj<RtBuffer>> {
++    let sel = "newBufferWithBytesNoCopy:length:options:deallocator:";
++    let (block, _type) = match device.rt().import_dma_buf(fd, length, deallocator) {
++        Ok(made) => made,
++        Err(error) => {
++            rt_refused_create(sel, &error);
++            return None;
++        }
++    };
++    // The buffer holds the block from here: the handle goes at the end of the call.
++    let made = match device.rt().new_buffer(block.id, 0, length, None) {
++        Ok(made) => made,
++        Err(error) => {
++            rt_refused_create(sel, &error);
++            return None;
++        }
++    };
++    Some(buffer_of(device, made, 0, (false, None), None))
++}
++
+ /// The imports of the host's memory live now.
+ static LIVE_IMPORTS: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -2755,7 +2788,7 @@ const KIND_ONLY_WHYS: [&str; 8] = [
  /// ("Dma-bufs of the pages"). A pointer rt refuses is imported as a copy, a block of rt's own,
  /// whose kind is `own`.
  pub fn pages_memory_kind() -> Option<&'static str> {
@@ -1734,7 +1887,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
  }
  
  impl RtObj<RtBuffer> {
-@@ -4902,7 +4902,7 @@ mod tests {
+@@ -4902,7 +4935,7 @@ mod tests {
      /// its `contents` the bytes; each release runs once rt freed its import, and the device then
      /// forgets its mapping. Where the device imports no dma-buf, the buffer is made over a copy,
      /// counted, and the test says so.
@@ -1743,7 +1896,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn dma_bufs_of_pages_on_vulkan() {
          use crate::core::num::ToU64 as _;
-@@ -5111,7 +5111,7 @@ mod tests {
+@@ -5111,7 +5144,7 @@ mod tests {
      /// made by the host, and not as too large for one dma-buf; its bytes are the pages the view
      /// shows, which a blit reads and writes. The device then makes buffers, and imports a run of
      /// pages, as before.
@@ -1752,7 +1905,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_of_two_runs_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5249,7 +5249,7 @@ mod tests {
+@@ -5249,7 +5282,7 @@ mod tests {
      /// whose bytes a blit reads and writes through the import. Its deallocator runs once rt freed
      /// the import, and the device then forgets it. Where the host makes no dma-buf (no udmabuf),
      /// the buffer is made over a copy, counted, and the test says so.
@@ -1761,7 +1914,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn a_region_span_imports_as_a_dma_buf_where_no_pointer_is_taken_on_vulkan() {
          let platform = RtPlatform::new();
-@@ -5344,7 +5344,7 @@ mod tests {
+@@ -5344,7 +5377,7 @@ mod tests {
      /// copy, counted as too large, copied and as no several dma-bufs imported. Its `contents` are
      /// the view, whose last page is the file's last run. Where the host makes no dma-buf, or
      /// udmabuf takes more runs than the test makes, unchecked.
@@ -1770,7 +1923,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_past_one_dma_buf_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5499,7 +5499,7 @@ mod tests {
+@@ -5499,7 +5532,7 @@ mod tests {
      /// no dma-buf went, each once; else by its pointer. Where rt refuses that pointer too (RADV's,
      /// of a file's pages), made over a copy, counted as refused and copied. Its bytes are the
      /// pages the view shows.
@@ -1779,7 +1932,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_whose_dma_buf_went_nowhere_count_why_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5572,7 +5572,7 @@ mod tests {
+@@ -5572,7 +5605,7 @@ mod tests {
      /// files again: by its pointer, or, where rt refuses that (RADV's, of a file's pages), as a
      /// dma-buf of the files behind them, or a copy, none counted as from its files. Its bytes are
      /// the pages the view shows. Where views are not mapped through dma-bufs here, unchecked.
@@ -1788,7 +1941,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_after_one_refused_through_dma_bufs_are_mapped_from_files_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5655,7 +5655,7 @@ mod tests {
+@@ -5655,7 +5688,7 @@ mod tests {
      /// behind them, or a copy, none counted as from its files. Nothing set views from their files
      /// for every view. Its bytes are the pages the view shows. Where the host makes no dma-buf, or
      /// udmabuf takes 4,096 runs or more, unchecked.
@@ -1797,7 +1950,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_past_one_dma_buf_are_mapped_from_files_where_none_several_bind_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5736,7 +5736,7 @@ mod tests {
+@@ -5736,7 +5769,7 @@ mod tests {
      /// lies in a dma-buf's mapping, and one over a run of a file's pages, whose pointer goes
      /// first, are each made over a copy, counted as refused, copied, and as both refused once.
      /// Their `contents` are the pages. Where the host makes no dma-buf, unchecked.
@@ -2202,7 +2355,7 @@ index fd70b97577f672a72dee357ae2d6cd276a04946e..d09a6de9270118971ef45ac74a920573
      /// does not; never a usage the surface does not list, nor one the swapchain does not ask
      #[test]
 diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
-index 1563ca4e0d360c398967f91967aeacc7154dc5b5..f04d25411b729b749bc7673ac1c9c7fa30533d54 100644
+index 1563ca4e0d360c398967f91967aeacc7154dc5b5..d76f8982d7a237040ef425aa46ba5af5e62853b1 100644
 --- a/crates/reims-vgpu-window/src/lib.rs
 +++ b/crates/reims-vgpu-window/src/lib.rs
 @@ -6,7 +6,9 @@
@@ -2246,12 +2399,12 @@ index 1563ca4e0d360c398967f91967aeacc7154dc5b5..f04d25411b729b749bc7673ac1c9c7fa
 +/// On Android, the host's `ANativeWindow` for the window of the next display that opens one
 +/// (`native/android.rs`).
 +#[cfg(target_os = "android")]
-+pub use native::set_native_window;
++pub use native::{set_buffer_target, set_native_window};
  pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
  pub use screens::HostScreen;
  
 diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
-index 25aa5744c6e51625255388ffc275e887c384a6bc..6421aaa3417b18763fad31ecb51096319df0168a 100644
+index 25aa5744c6e51625255388ffc275e887c384a6bc..9792d36c5b113ebd5d3b507a23833b7e1f17636d 100644
 --- a/crates/reims-vgpu-window/src/native.rs
 +++ b/crates/reims-vgpu-window/src/native.rs
 @@ -12,7 +12,12 @@
@@ -2272,7 +2425,7 @@ index 25aa5744c6e51625255388ffc275e887c384a6bc..6421aaa3417b18763fad31ecb5109631
  use windows::{HOST_OS, compositor_device, window_system};
  
 +#[cfg(target_os = "android")]
-+pub use android::set_native_window;
++pub use android::{set_buffer_target, set_native_window};
 +#[cfg(target_os = "android")]
 +pub(crate) use android::{
 +    Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
@@ -2282,10 +2435,10 @@ index 25aa5744c6e51625255388ffc275e887c384a6bc..6421aaa3417b18763fad31ecb5109631
  #[cfg(target_os = "macos")]
 diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f704147f5
+index 0000000000000000000000000000000000000000..cfc59353355c2fb7d286206398d3a51fd577932d
 --- /dev/null
 +++ b/crates/reims-vgpu-window/src/native/android.rs
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,397 @@
 +//! The window on Android: the host's own `ANativeWindow`, which a display is drawn into through
 +//! a Vulkan swapchain over it.
 +//!
@@ -2361,9 +2514,16 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +    fn ANativeWindow_getHeight(window: *mut c_void) -> i32;
 +}
 +
-+/// The host's `ANativeWindow`, with a reference of the library's own, let go at its drop.
++/// What the render thread draws for: the host's `ANativeWindow`, with a reference of the library's
++/// own, let go at its drop; or no window at all, only the size of the buffers the host gave
++/// ([`set_buffer_target`]), which a sink of its own draws into with no Vulkan surface.
 +#[derive(Debug)]
-+struct NativeWindow(NonNull<c_void>);
++struct NativeWindow {
++    /// The window, `None` for a buffer target.
++    window: Option<NonNull<c_void>>,
++    /// A buffer target's size in pixels; unread where there is a window.
++    fixed: (u32, u32),
++}
 +
 +// SAFETY: an `ANativeWindow` counts its references atomically and serializes its calls itself,
 +// so any thread may make them; the library's are the reads of its size and its release here,
@@ -2379,16 +2539,30 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +    unsafe fn acquire(window: NonNull<c_void>) -> NativeWindow {
 +        // SAFETY: the caller's.
 +        unsafe { ANativeWindow_acquire(window.as_ptr()) };
-+        NativeWindow(window)
++        NativeWindow {
++            window: Some(window),
++            fixed: (0, 0),
++        }
++    }
++
++    /// A target of buffers of `width` by `height` pixels, with no window.
++    fn buffers(width: u32, height: u32) -> NativeWindow {
++        NativeWindow {
++            window: None,
++            fixed: (width, height),
++        }
 +    }
 +
 +    /// Its size in pixels, width then height; 0 for a side the window does not answer.
 +    fn pixels(&self) -> (u32, u32) {
++        let Some(window) = self.window else {
++            return self.fixed;
++        };
 +        // SAFETY: the window lives while this holds its reference.
 +        let (width, height) = unsafe {
 +            (
-+                ANativeWindow_getWidth(self.0.as_ptr()),
-+                ANativeWindow_getHeight(self.0.as_ptr()),
++                ANativeWindow_getWidth(window.as_ptr()),
++                ANativeWindow_getHeight(window.as_ptr()),
 +            )
 +        };
 +        (
@@ -2400,20 +2574,24 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +
 +impl Drop for NativeWindow {
 +    fn drop(&mut self) {
-+        // SAFETY: the reference this took at its make.
-+        unsafe { ANativeWindow_release(self.0.as_ptr()) };
++        if let Some(window) = self.window {
++            // SAFETY: the reference this took at its make.
++            unsafe { ANativeWindow_release(window.as_ptr()) };
++        }
 +    }
 +}
 +
 +impl VulkanTarget for NativeWindow {
 +    /// A surface of the window (`vkCreateAndroidSurfaceKHR`, which `get_instance_proc_addr` looks
 +    /// up on `instance`): `None` where the instance has no such command (its loader lists no
-+    /// `VK_KHR_android_surface`) or makes none, which is logged.
++    /// `VK_KHR_android_surface`) or makes none, which is logged; `None` for a buffer target,
++    /// which has no window.
 +    fn create_surface(
 +        &self,
 +        get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
 +        instance: vk::Instance,
 +    ) -> Option<vk::SurfaceKHR> {
++        let window = self.window?;
 +        // SAFETY: a live instance's look-up of an instance command by its name.
 +        let found =
 +            unsafe { get_instance_proc_addr(instance, c"vkCreateAndroidSurfaceKHR".as_ptr()) };
@@ -2427,7 +2605,7 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +        // SAFETY: the command the loader answers for the name, whose signature is
 +        // `vkCreateAndroidSurfaceKHR`'s.
 +        let create: vk::PFN_vkCreateAndroidSurfaceKHR = unsafe { std::mem::transmute(found) };
-+        let info = vk::AndroidSurfaceCreateInfoKHR::default().window(self.0.as_ptr());
++        let info = vk::AndroidSurfaceCreateInfoKHR::default().window(window.as_ptr());
 +        let mut surface = vk::SurfaceKHR::null();
 +        // SAFETY: a valid create info naming the host's live window, which outlives the surface:
 +        // the render thread lets its reference go after its presenter (`run`), on a live
@@ -2472,6 +2650,24 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +    let window = NonNull::new(window).map(|window| unsafe { NativeWindow::acquire(window) });
 +    let pixels = window.as_ref().map(NativeWindow::pixels);
 +    let before = std::mem::replace(&mut *GIVEN.lock(), Given { window, pixels });
++    // The release of one no display took, with the lock let go of.
++    drop(before);
++}
++
++/// The host gives buffers of `width` by `height` pixels instead of a window: the next display
++/// that opens one draws for them, through a sink of its own that draws into the buffers' memory
++/// with no Vulkan surface and no swapchain (`reims-vgpu`'s `graphics::ahb_display`). The render
++/// thread, its pacing and the display's mode and screen are the window's, over this size. Takes
++/// back a window or buffers given before that no display took.
++pub fn set_buffer_target(width: u32, height: u32) {
++    let given = NativeWindow::buffers(width, height);
++    let before = std::mem::replace(
++        &mut *GIVEN.lock(),
++        Given {
++            window: Some(given),
++            pixels: Some((width, height)),
++        },
++    );
 +    // The release of one no display took, with the lock let go of.
 +    drop(before);
 +}
@@ -2654,10 +2850,19 @@ index af1fd2c36d254be7fd19ad4191bd177f13df541b..22c6b22ef6065cb06ad24eb69f7365c4
  )]
  pub(crate) fn none(why: &str) {
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e746bd12a 100644
+index 323eae85200036f6aad97056e62fc5b401729ee7..831995495af72eb7ac7874ed2525f18be4899e72 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -188,16 +188,16 @@ mod compile;
+@@ -181,6 +181,8 @@ use crate::pool::{
+ use crate::trail;
+ use crate::window::WindowLink;
+ 
++#[cfg(target_os = "android")]
++pub mod ahb_display;
+ mod answers;
+ mod av1;
+ mod color;
+@@ -188,16 +190,16 @@ mod compile;
  mod completion;
  mod create_waits;
  mod decode;
@@ -2677,7 +2882,7 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e
  mod nvidia;
  mod present;
  mod read;
-@@ -207,7 +207,7 @@ mod slow_answers;
+@@ -207,7 +209,7 @@ mod slow_answers;
  mod snapshot;
  mod summary;
  mod trip;
@@ -2686,7 +2891,7 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e
  mod vaapi;
  mod video_choice;
  #[cfg(test)]
-@@ -262,7 +262,7 @@ pub type GraphicsRouteDoorbellPageFn =
+@@ -262,7 +264,7 @@ pub type GraphicsRouteDoorbellPageFn =
  /// function, is not offered it: its guest rings every doorbell as before the bit, every write
  /// runs through [`GraphicsDevice::mmio_write_taking`], and nothing changes for the guest.
  fn offers_doorbell_asks(callbacks: &GraphicsCallbacks) -> bool {
@@ -2695,6 +2900,312 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e
  }
  
  /// A graphics device's callbacks. `raise_interrupt` is called on the thread that posts the event
+@@ -7186,6 +7188,11 @@ fn scanout_sink<P: ApiPlatform>(
+         Arc::clone(&any).downcast::<reims_vgpu_vulkan::RtPlatform>(),
+         Arc::clone(&presented_any).downcast::<Presented<reims_vgpu_vulkan::RtPlatform>>(),
+     ) {
++        // Buffers the host gave to draw into, where the device can take them (`ahb_display`).
++        #[cfg(target_os = "android")]
++        if let Some(sink) = ahb_display::sink(Arc::clone(&rt), region, shown, &presented) {
++            return Some(sink);
++        }
+         return rt_window::sink(rt, region, shown, &presented);
+     }
+     let _ = (any, presented_any, region, shown);
+diff --git a/crates/reims-vgpu/src/graphics/ahb_display.rs b/crates/reims-vgpu/src/graphics/ahb_display.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..220c5cf8058b93a88813575979279a9a0fea2584
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/ahb_display.rs
+@@ -0,0 +1,288 @@
++//! A graphics display's window sink that draws into buffers the host owns, with no Vulkan surface:
++//! the zero-copy path for a device whose driver has no `VK_KHR_android_surface` (Mesa's Turnip on
++//! Android). The host allocates a ring of `AHardwareBuffer`s, gives the library their dma-bufs
++//! ([`set_buffer_target`]), and takes each drawn frame as a buffer index and a sync file that
++//! signals once the GPU has finished it. Nothing reads or converts a pixel on the CPU.
++//!
++//! **The path of a frame.** The window's render thread asks the host for a free buffer
++//! ([`BufferTarget::acquire`]); the draw is the display's own, into a texture over that buffer's
++//! dma-buf import (`rt_platform::buffer::over_dma_buf`), in place; the command buffer signals a
++//! sync file at its end (`CommandBuffer::signal_sync_file`), which its scheduled handler, run once
++//! the submission has passed `vkQueueSubmit2`, takes and hands to the host with the index
++//! ([`BufferTarget::frame`]). The host sends the file to the app, which composites the buffer once
++//! it has signalled; the host's next [`BufferTarget::acquire`] answers the buffers the app has
++//! released.
++//!
++//! **When it is used.** Only where the host has given buffers before the device is created, the
++//! device's Shared memory type imports a dma-buf (`rt::Limit::ImportCoherence`) and the device
++//! exports a sync file (`Device::supports_sync_file`); where any of those is not so the window
++//! takes the swapchain path as before ([`super::scanout_sink`]).
++//!
++//! **A lost frame.** A command buffer that ends without running hands the host no file: it calls
++//! [`BufferTarget::frame`] with [`FRAME_ABANDONED`], and the host takes the buffer back unshown.
++
++use std::ffi::c_void;
++use std::os::fd::{IntoRawFd as _, OwnedFd};
++use std::sync::Arc;
++
++use reims_vgpu_graphics::region::Region;
++use reims_vgpu_vulkan::RtPlatform;
++use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
++use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
++use reims_vgpu_vulkan::core::platform::values::TextureDesc;
++use reims_vgpu_vulkan::core::platform::Platform as _;
++use reims_vgpu_vulkan::core::raise::OnFault;
++use reims_vgpu_vulkan::rt_platform::{RtObj, RtTexture};
++use reims_vgpu_window::{
++    Drawn, DrawnCursor, DrawnOverlay, FrameSink, PixelRect, Presenter, VulkanTarget,
++};
++
++use super::sink::ScanoutDraw;
++use super::{Presented, Shown};
++use crate::entry;
++use crate::entry::no_catch;
++
++/// `MTLPixelFormatRGBA8Unorm`: an `AHardwareBuffer` of `R8G8B8A8_UNORM`.
++const RGBA8_UNORM: u64 = 70;
++/// `MTLTextureUsageRenderTarget`: the display is drawn into the texture and nothing samples it.
++const RENDER_TARGET: u64 = 0x4;
++/// `MTLResourceStorageModeShared`: the dma-buf's pages, which the CPU and the GPU both reach.
++const SHARED: u64 = 0;
++/// The `frame` callback's file for a buffer that holds no frame: the draw ended without running.
++pub const FRAME_ABANDONED: i32 = -2;
++
++/// One buffer of the host's ring.
++#[derive(Debug)]
++pub struct TargetBuffer {
++    /// Its dma-buf, which the library duplicates.
++    pub fd: OwnedFd,
++    /// Bytes from a row to the next.
++    pub stride: u32,
++}
++
++/// What the host gave in place of a window ([`set_buffer_target`]).
++pub struct BufferTarget {
++    /// The buffers' size in pixels.
++    pub width: u32,
++    pub height: u32,
++    /// The ring, in the order the host numbers it.
++    pub buffers: Vec<TargetBuffer>,
++    /// The host's own, passed back to both callbacks.
++    pub ctx: *mut c_void,
++    /// The index of a buffer free to draw into, or a negative number where none is: the draw is
++    /// tried again shortly. Called on the window's render thread.
++    pub acquire: extern "C" fn(ctx: *mut c_void) -> i32,
++    /// A frame is drawn into buffer `index`: `sync_fd` is a file that signals once the GPU has
++    /// finished it, which the callee owns; -1 where the GPU has finished already;
++    /// [`FRAME_ABANDONED`] where the draw never ran. Called on the runtime's submit thread, which
++    /// every later submission of the device waits on: it returns promptly.
++    pub frame: extern "C" fn(ctx: *mut c_void, index: i32, sync_fd: i32),
++}
++
++// SAFETY: the host's context is its own to share between its threads, as the callbacks are
++// (`reims_vgpu.h`, `RvgAndroidBufferTarget`).
++unsafe impl Send for BufferTarget {}
++// SAFETY: as above.
++unsafe impl Sync for BufferTarget {}
++
++impl std::fmt::Debug for BufferTarget {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("BufferTarget")
++            .field("size", &(self.width, self.height))
++            .field("buffers", &self.buffers.len())
++            .finish_non_exhaustive()
++    }
++}
++
++/// The target the host gave last, which the next device's window takes.
++static TARGET: std::sync::Mutex<Option<Arc<BufferTarget>>> = std::sync::Mutex::new(None);
++
++/// The host gives buffers in place of a window, or none (`None`): the display of the next device
++/// made with a window draws into them ([the module doc](self)), and the window's size and the
++/// mode the display offers its guest are theirs. Takes back what was given before.
++pub fn set_buffer_target(target: Option<BufferTarget>) {
++    if let Some(target) = &target {
++        reims_vgpu_window::set_buffer_target(target.width, target.height);
++    }
++    *TARGET.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = target.map(Arc::new);
++}
++
++/// The target the host gave, if it did.
++fn current() -> Option<Arc<BufferTarget>> {
++    TARGET
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner)
++        .clone()
++}
++
++/// The sink of a graphics display over the host's buffers; `None`, said, where the host gave none
++/// or the device cannot take them, so that the window takes the swapchain path ([the module
++/// doc](self)).
++pub(super) fn sink(
++    platform: Arc<RtPlatform>,
++    region: &Arc<Region>,
++    shown: &Arc<Shown>,
++    presented: &Arc<Presented<RtPlatform>>,
++) -> Option<Arc<dyn FrameSink>> {
++    let target = current()?;
++    let descriptor_platform = Arc::clone(&platform);
++    let draw = Arc::new(ScanoutDraw::new(platform, region, shown, presented)?);
++    if !draw.device.rt().supports_sync_file() {
++        log::warn!(
++            target: "reims_vgpu::graphics",
++            "the host gave buffers to draw into, but the GPU exports no sync file: the window \
++             takes the swapchain path"
++        );
++        return None;
++    }
++    let mut textures = Vec::with_capacity(target.buffers.len());
++    let mut buffers = Vec::with_capacity(target.buffers.len());
++    for (index, given) in target.buffers.iter().enumerate() {
++        let refused = |why: &str| {
++            log::warn!(
++                target: "reims_vgpu::graphics",
++                "the GPU cannot draw into the host's buffer {index} ({why}): the window takes the \
++                 swapchain path"
++            );
++        };
++        let Ok(fd) = given.fd.try_clone() else {
++            refused("its dma-buf cannot be duplicated");
++            return None;
++        };
++        let length = u64::from(given.stride) * u64::from(target.height);
++        let Some(buffer) =
++            reims_vgpu_vulkan::rt_platform::buffer::over_dma_buf(&draw.device, fd, length, None)
++        else {
++            refused("the runtime refused its dma-buf");
++            return None;
++        };
++        let descriptor = descriptor_platform.texture_descriptor(&TextureDesc {
++            pixel_format: RGBA8_UNORM,
++            width: u64::from(target.width),
++            height: u64::from(target.height),
++            usage: RENDER_TARGET,
++            resource_options: Some(SHARED),
++            ..TextureDesc::default()
++        });
++        let Some(texture) = no_catch(buffer.new_texture(
++            OnFault::Die,
++            &descriptor,
++            0,
++            u64::from(given.stride),
++        )) else {
++            refused("the runtime refused a render target over it");
++            return None;
++        };
++        buffers.push(buffer);
++        textures.push(texture);
++    }
++    log::info!(
++        target: "reims_vgpu::graphics",
++        "the display draws into the host's {} buffers of {}x{} (no swapchain, no copy)",
++        textures.len(),
++        target.width,
++        target.height
++    );
++    Some(Arc::new(AhbSink {
++        shared: Arc::new(Ring {
++            draw,
++            target,
++            textures,
++            _buffers: buffers,
++        }),
++    }))
++}
++
++/// What presents a graphics display into the host's buffers.
++struct AhbSink {
++    shared: Arc<Ring>,
++}
++
++/// The draw, the host's target and the render targets over its buffers.
++struct Ring {
++    draw: Arc<ScanoutDraw<RtPlatform>>,
++    target: Arc<BufferTarget>,
++    /// A render target over each buffer, in the host's order.
++    textures: Vec<RtObj<RtTexture>>,
++    /// The imports the textures lie over.
++    _buffers: Vec<RtObj<reims_vgpu_vulkan::rt_platform::RtBuffer>>,
++}
++
++impl FrameSink for AhbSink {
++    /// A presenter over the buffers; none where rt's device is lost (as the swapchain's). The
++    /// window target is not read: there is no surface.
++    fn presenter(&self, _target: &dyn VulkanTarget) -> Option<Box<dyn Presenter>> {
++        if self.shared.draw.device.is_lost() {
++            log::warn!(
++                target: "reims_vgpu::graphics",
++                "no presenter for the host's buffers: rt's device is lost, and the window stays empty"
++            );
++            return None;
++        }
++        Some(Box::new(AhbPresenter {
++            ring: Arc::clone(&self.shared),
++        }))
++    }
++}
++
++/// The presenter over the host's buffers, on the window's render thread.
++struct AhbPresenter {
++    ring: Arc<Ring>,
++}
++
++impl Presenter for AhbPresenter {
++    /// The display drawn into the buffer the host says is free, which the host is told of once
++    /// the draw is scheduled: [`Drawn::Retry`] where none is free, [`Drawn::Nothing`] where the
++    /// draw is refused (the buffer then goes back unshown).
++    fn draw(
++        &mut self,
++        drawable: (u64, u64),
++        scale: f64,
++        region: PixelRect,
++        cursor: Option<&DrawnCursor>,
++        overlay: Option<&DrawnOverlay>,
++    ) -> Drawn {
++        let ring = &self.ring;
++        entry::run(|_| {
++            ring.draw.drawn(drawable, scale);
++            let index = (ring.target.acquire)(ring.target.ctx);
++            let Some(texture) = usize::try_from(index)
++                .ok()
++                .and_then(|index| ring.textures.get(index))
++            else {
++                return Drawn::Retry;
++            };
++            let committed = ring.draw.scoped(|| {
++                let (command_buffer, presents) =
++                    ring.draw.encode(texture, region, cursor, overlay)?;
++                if command_buffer.rt().signal_sync_file().is_err() {
++                    return None;
++                }
++                let target = Arc::clone(&ring.target);
++                let told = command_buffer.rt().add_scheduled_handler(move |ran| {
++                    // The submission has passed `vkQueueSubmit2`: the file may be taken.
++                    let fd = match ran.take_sync_file() {
++                        Ok(Some(file)) => file.into_raw_fd(),
++                        Ok(None) => -1,
++                        Err(_) => FRAME_ABANDONED,
++                    };
++                    (target.frame)(target.ctx, index, fd);
++                });
++                if told.is_err() {
++                    return None;
++                }
++                presents.after(&command_buffer);
++                no_catch(command_buffer.commit(OnFault::Die));
++                Some(())
++            });
++            match committed {
++                Some(()) => Drawn::Presented,
++                None => {
++                    // Nothing was committed: the host takes the buffer back unshown.
++                    (ring.target.frame)(ring.target.ctx, index, FRAME_ABANDONED);
++                    Drawn::Nothing
++                }
++            }
++        })
++    }
++}
 diff --git a/crates/reims-vgpu/src/graphics/av1.rs b/crates/reims-vgpu/src/graphics/av1.rs
 index 460a0aca8ea4e63df687d256f2da91ae5a4093ab..ebd8d332931d4366ad3a124516f5d06dcb2f2bb9 100644
 --- a/crates/reims-vgpu/src/graphics/av1.rs
@@ -3363,10 +3874,10 @@ index 7846c4394f577f7f2622eb9391403e170b7df12a..ab433db6bce9722eb7a65110151c97d3
      buffer: &P::Buffer,
      planes: &[PlaneLayout; 2],
 diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
-index d17593527a56bab16cd988dfb6b4c81e8435a6d9..6d3a2681f750eaa62c4921b3f1f26f27e510e3eb 100644
+index d17593527a56bab16cd988dfb6b4c81e8435a6d9..977236a1a8931c8dcd54841635060fc61855f991 100644
 --- a/crates/reims-vgpu/src/lib.rs
 +++ b/crates/reims-vgpu/src/lib.rs
-@@ -58,6 +58,11 @@ pub use reims_vgpu_vulkan::RtPlatform;
+@@ -58,6 +58,17 @@ pub use reims_vgpu_vulkan::RtPlatform;
  
  /// The platform every handle is made on: `RtPlatform`, over metal2vulkan-runtime.
  pub type DefaultPlatform = RtPlatform;
@@ -3375,6 +3886,12 @@ index d17593527a56bab16cd988dfb6b4c81e8435a6d9..6d3a2681f750eaa62c4921b3f1f26f27
 +/// `rvg_android_set_native_window`.
 +#[cfg(target_os = "android")]
 +pub use reims_vgpu_window::set_native_window as set_android_native_window;
++/// On Android, gives the library buffers to draw into in place of a window
++/// (`graphics::ahb_display`); the C API's `rvg_android_set_buffer_target`.
++#[cfg(target_os = "android")]
++pub use graphics::ahb_display::{
++    BufferTarget, FRAME_ABANDONED, TargetBuffer, set_buffer_target as set_android_buffer_target,
++};
  pub use reims_vgpu_window::{
      BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
      MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,

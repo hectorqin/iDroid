@@ -396,6 +396,8 @@ func buildRegistry(dt *dtNode) *regNode {
 	}
 	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
+	// Declare a Generic Desktop keyboard; this does not forward Android IME text.
+	services = append(services, hid("keyboard", "Keyboard", 0x01, 0x06, nil))
 
 	services = append(services, batteryService(id))
 

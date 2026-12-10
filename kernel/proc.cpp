@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -162,6 +163,19 @@ int guest_env(const char* gpath, const char** out) {
   return n;
 }
 
+// launchd passes the app's data container in its environment. A daemon's
+// ordinary HOME (often /var/mobile) is not a sandbox container.
+const char* data_container(char* const* envp) {
+  for (; *envp; ++envp) {
+    std::string_view value(*envp);
+    if (!value.starts_with("HOME=") && !value.starts_with("CFFIXED_USER_HOME=")) continue;
+    auto home = value.substr(value.find('=') + 1);
+    if (home.starts_with("/private/var/mobile/Containers/Data/") ||
+        home.starts_with("/var/mobile/Containers/Data/")) return home.data();
+  }
+  return "";
+}
+
 // `extra`: strings appended to the copy (--guest-env, for every program's environment).
 char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra = 0) {
   const uint64_t* v = reinterpret_cast<const uint64_t*>(arr);
@@ -270,7 +284,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     log_program(base ? base + 1 : path_buf);
   }
 
-  ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  snprintf(self().container, sizeof self().container, "%s", data_container(envp));
+  ILOG(kLoad, "exec %s: pid %d parent %d host %d fd0 %s", path_buf, self().pid, self().ppid,
+       getpid(), fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
@@ -711,7 +727,8 @@ Cred& cred() { return assumed() ? t_cred : self().cred; }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
   if (self().cred.euid != 0) return d::EPERM_;
-  if (uid == kAuthIdNone) {
+  // Keep the fork's legacy restore forms alongside Darwin's KAUTH_UID_NONE.
+  if (uid == kAuthIdNone || (uid == UINT32_MAX && gid == UINT32_MAX) || (uid == 0 && gid == 0)) {
     if (!assumed()) return d::EPERM_;
     t_assumed_by = 0;
     return 0;

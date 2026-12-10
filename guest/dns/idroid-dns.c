@@ -34,7 +34,7 @@ static void add_record(xpc_object_t results, const char* name, int type, const v
   xpc_dictionary_set_uint64(rr, "rclass", 1);
   xpc_dictionary_set_uint64(rr, "interface_index", 0);
   xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
-  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? 4 : 0);
+  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? (type == 28 ? 16 : 4) : 0);
   xpc_dictionary_set_uint64(rr, "rtype", type);
   xpc_dictionary_set_string(rr, "rname", name);
   xpc_dictionary_set_uint64(rr, "rprotocol", 1);
@@ -48,6 +48,7 @@ struct LookupQuery {
   size_t host_len;
   uint64_t req_id;
   int want_svcb;
+  uint64_t protocols;
 };
 
 static void answer(xpc_connection_t peer, xpc_object_t request) {
@@ -72,21 +73,29 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   q.host_len = host_len;
   q.req_id = xpc_dictionary_get_uint64(request, "id");
   q.want_svcb = xpc_dictionary_get_value(params, "service_scheme") != NULL;
+  q.protocols = xpc_dictionary_get_uint64(params, "protocols");  // 0 = both
   xpc_retain(peer);
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    uint32_t addresses[16] = {0};
+    uint8_t addresses[32][17];
     size_t len = sizeof addresses;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) ||
-        len < 4 || !addresses[0])
-      len = 0;
+    int failed = sysctlbyname("net.idroid.addresses", addresses, &len, (void*)q.host, q.host_len);
     xpc_object_t results = xpc_array_create(NULL, 0);
     if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    int want4 = !q.protocols || (q.protocols & 1), want6 = !q.protocols || (q.protocols & 2);
+    int have4 = 0, have6 = 0;
+    for (size_t i = 0; !failed && i < len / sizeof addresses[0]; ++i) {
+      int type = addresses[i][0];
+      if ((type == 1 && want4) || (type == 28 && want6)) {
+        add_record(results, q.name, type, addresses[i] + 1);
+        if (type == 1) have4 = 1; else have6 = 1;
+      }
+    }
+    if (want4 && !have4) add_record(results, q.name, 1, NULL);
+    if (want6 && !have6) add_record(results, q.name, 28, NULL);
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);
     xpc_dictionary_set_value(event, "results", results);
+    if (failed) xpc_dictionary_set_int64(event, "error", -65563);  // kDNSServiceErr_ServiceNotRunning
     xpc_connection_send_message(peer, event);
     xpc_release(results);
     xpc_release(event);

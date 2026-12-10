@@ -22,6 +22,8 @@
 # there where it differs, unless that system is running (the app puts its package's back at
 # every boot). BUNDLE=keep runs with the root's as it is.
 # Logs: build/gpu/guest.log (ikernel and the program), build/gpu/host.log (the host).
+# With the app target, IDROID_TEST_TURNIP=1 selects the private ICD staged by
+# test-turnip-driver.py for the host and its compile helper only.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 gpu_target
@@ -44,6 +46,14 @@ else
 fi
 IK=$T/ikernel
 HOST=$T/bin/gpu-host
+TURNIP=
+if [ "${IDROID_TEST_TURNIP:-0}" = 1 ]; then
+    [ "${IDROID_TARGET:-shell}" = app ] || { echo 'IDROID_TEST_TURNIP requires IDROID_TARGET=app' >&2; exit 2; }
+    TURNIP=$DEV/turnip-icd
+    dsh "test -s '$TURNIP/freedreno.json' && test -s '$TURNIP/libvulkan.so.1'" || {
+        echo 'Run scripts/test-turnip-driver.py first.' >&2; exit 1;
+    }
+fi
 B=$ROOT/System/Library/Extensions/reims-graphics.bundle
 dsh "mkdir -p $T/bin $T/lib $T/tmp $ROOT/usr/local/bin"
 dstop $IK $HOST  # what an earlier run left running
@@ -76,14 +86,20 @@ fi
 # `host_stop`.
 {
     cat <<HEAD
-T=$T IK=$IK HOST=$HOST ROOT=$ROOT SOCKET=$SOCKET
+T=$T IK=$IK HOST=$HOST ROOT=$ROOT SOCKET=$SOCKET TURNIP=$TURNIP
 HOST_FLAGS='${HOST_FLAGS--v}'
 HEAD
     cat <<'BODY'
 cd $T || exit 1
 host_start() {  # the host, listening; its pid in H
     rm -f test-host.log
-    HOME=$T TMPDIR=$T/tmp $HOST $HOST_FLAGS $SOCKET > test-host.log 2>&1 < /dev/null &
+    (
+        if [ -n "$TURNIP" ]; then
+            export LD_LIBRARY_PATH="$T/lib:$TURNIP" VK_DRIVER_FILES="$TURNIP/freedreno.json"
+        fi
+        export HOME=$T TMPDIR=$T/tmp
+        exec "$HOST" $HOST_FLAGS "$SOCKET"
+    ) > test-host.log 2>&1 < /dev/null &
     H=$!
     i=0; until grep -q 'listening on' test-host.log 2>/dev/null || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done
     grep -q 'listening on' test-host.log || { echo 'the host did not start'; cat test-host.log; exit 1; }

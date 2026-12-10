@@ -11,6 +11,7 @@
 //	                                                         made it (what the app runs at boot)
 //	fwprep data -root DIR -ikernel PATH [-lockscreen]        the Data volume's restore leftovers
 //	                                                         (data.go; scripts/prepare-data.sh)
+//	fwprep framebuffer -root DIR                           default to an 8-bit framebuffer
 //	fwprep job -root DIR                                      iDroid's own daemons into launchd's
 //	                                                         job cache (launchd.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
@@ -48,6 +49,8 @@ func main() {
 		err = decryptCmd(os.Args[2:])
 	case "job":
 		err = jobCmd(os.Args[2:])
+	case "framebuffer":
+		err = framebufferCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -67,6 +70,7 @@ func usage() {
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR`)
+       fwprep job -root DIR
+       fwprep framebuffer -root DIR`)
 	os.Exit(2)
 }

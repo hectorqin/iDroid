@@ -5,8 +5,12 @@
 // properties in binary and XML form, iterators and user-client connections.
 #pragma once
 #include "mig.h"
+#include "panel_mode.h"
 
 namespace idroid::iokit {
+
+// Set only by ikernel's startup options, then inherited by all guest processes.
+extern PanelMode g_panel_mode;
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.

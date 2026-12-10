@@ -1354,11 +1354,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(args, gp<uint8_t>(a[2]), sizeof args);
         if (args[3] && !vm::range_in_guest(args[2], args[3])) return Sys::fail(d::EFAULT_);
         char cpath[512];
-        if (!proc::container_of_pid(static_cast<int32_t>(args[0]), cpath, sizeof cpath))
+        int32_t pid = static_cast<int32_t>(args[0]);
+        if (!proc::container_of_pid(pid, cpath, sizeof cpath))
           return Sys::fail(d::ENOTSUP_);
         size_t need = strlen(cpath) + 1;
         if (args[3] < need) return Sys::fail(d::ENOMEM_);
         memcpy(gp<char>(args[2]), cpath, need);
+        ILOG(kPath, "sandbox: container caller %d pid %d size %llu path %s", proc::self_pid(), pid,
+             (unsigned long long)args[3], cpath);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 0x42) {
