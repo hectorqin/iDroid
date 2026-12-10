@@ -80,10 +80,16 @@ dispatch on this phone: all 4,096 BGRA pixels and 1,024 output words matched. Th
 still measures queue durations in GPU ticks, but Metal reports zero for absolute GPU times
 because this ICD has no calibrated timestamps.
 
+A GPU-enabled APK built by `scripts/build-apk.sh` includes Turnip by default (the build uses
+`python3`, `dpkg-deb` and `curl`; set `IDROID_APK_TURNIP=0` for a system-driver-only build).
+On a reported SM8550 with Android 12 or later, setup and boot try the packaged driver first.
+Only the GPU host and its shader compiler see this loader. The app uses the panel link with
+Turnip; if the host cannot start, it tries system Vulkan before falling back to CPU rendering.
+
 For development, `ANDROID_SERIAL=... scripts/test-turnip-driver.py` stages the pinned driver
 beside the app's test files. Build the test host and guest programs as below, then run
 `IDROID_TARGET=app IDROID_TEST_TURNIP=1 BUNDLE=keep scripts/test-gpu.sh /usr/local/bin/metaltri`
-with `ANDROID_SERIAL` exported. This selects the driver for that test, not for ordinary APK boots.
+with `ANDROID_SERIAL` exported. The test uses its own driver files.
 
 The installed firmware also reached SpringBoard with this driver. To display it, run the
 host without `--display`: this ICD does not offer `VK_KHR_android_surface`. The panel link

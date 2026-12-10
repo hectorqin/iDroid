@@ -48,36 +48,12 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
-            log.delete();
-            // The frames go to this app's window through the relay the package carries for a
-            // host of another user (the development boot's): for this one it only connects.
-            // For debugging, a file gpu-host.args beside the root, one argument a line: the
-            // host's options in place of -v (--trace: a line for each command buffer).
-            List<String> cmd = new ArrayList<>();
-            cmd.add(host.getPath());
-            List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-            if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-            Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
-            ProcessBuilder b = new ProcessBuilder(cmd)
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            // The library keeps its caches (compiled pipelines) under HOME.
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            Process p = b.start();
-            // It listens once it has its device: a moment where there is one.
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) {
-                    Log.i(TAG, "the GPU's host is up");
-                    return options(c);
-                }
-                Thread.sleep(100);
-            }
-            p.destroy();
+            if (launch(c, host, dir, log, false)) return options(c);
             Log.w(TAG, "the GPU's host did not start (files/gpu-host.log): drawing on the CPU");
-        } catch (IOException | InterruptedException e) {
+        } catch (IOException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         return Collections.emptyList();
     }
@@ -94,27 +70,66 @@ final class Gpu {
         if (!host.exists()) return Probe.NO_HOST;
         File dir = new File(Kernel.home(c), "gpu"), log = new File(Kernel.home(c), "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
-        log.delete();
-        Process p = null;
         try {
-            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            p = b.start();
+            return launch(c, host, dir, log, true) ? Probe.YES : Probe.REFUSED;
+        } catch (IOException e) {
+            Log.w(TAG, "the GPU's host did not start", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return Probe.REFUSED;
+    }
+
+    /** Probe and boot try the same drivers, with independent sockets. */
+    private static boolean launch(Context c, File host, File dir, File log, boolean probe)
+            throws IOException, InterruptedException {
+        if (Turnip.supported(c)) {
+            try {
+                File driver = Turnip.prepare(c);
+                if (tryHost(c, host, dir, log, probe, driver)) return true;
+            } catch (IOException e) {
+                Log.w(TAG, "cannot prepare packaged Turnip", e);
+            }
+            Log.w(TAG, "packaged Turnip did not start; trying system Vulkan");
+        }
+        return tryHost(c, host, dir, log, probe, null);
+    }
+
+    private static boolean tryHost(Context c, File host, File dir, File log, boolean probe, File driver)
+            throws IOException, InterruptedException {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(host.getPath());
+        List<String> flags = probe ? Collections.emptyList() : Kernel.lines(new File(Kernel.home(c), "gpu-host.args"));
+        if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+        // Turnip draws the IOSurface; ikernel sends its pixels over the panel link. This ICD
+        // has no Android window extension. System Vulkan keeps the native display relay.
+        if (!probe && driver == null)
+            Collections.addAll(cmd, "--display", new File(host.getParentFile(), "libidroidrelay.so").getPath());
+        cmd.add(probe ? SOCKET + "-probe" : SOCKET);
+        ProcessBuilder b = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true).redirectOutput(log);
+        b.environment().put("HOME", dir.getPath());
+        b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+        if (driver != null) {
+            b.environment().put("LD_LIBRARY_PATH", driver.getPath() + ":" + host.getParent());
+            b.environment().put("VK_DRIVER_FILES", new File(driver, "freedreno.json").getPath());
+        }
+        Process p = b.start();
+        boolean keep = false;
+        try {
             for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) return Probe.YES;
+                if (says(log, "listening on")) {
+                    keep = !probe;
+                    Log.i(TAG, (probe ? "GPU probe: " : "GPU host: ") + (driver != null ? "packaged Turnip" : "system Vulkan"));
+                    return true;
+                }
                 Thread.sleep(100);
             }
-            Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
-            return says(log, "listening on") ? Probe.YES : Probe.REFUSED;
-        } catch (IOException | InterruptedException e) {
-            Log.w(TAG, "the GPU's host did not start", e);
-            return Probe.REFUSED;
+            return false;
         } finally {
-            if (p != null) p.destroy();
+            if (!keep && p.isAlive()) {
+                p.destroyForcibly();
+                p.waitFor();  // release the socket before the next driver is tried
+            }
         }
     }
 

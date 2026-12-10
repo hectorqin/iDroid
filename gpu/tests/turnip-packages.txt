@@ -1,4 +1,6 @@
 # Termux main/aarch64: SHA-256, package path, shared libraries needed for offscreen Turnip.
+# Shared license texts for APK notices (no runtime libraries).
+a3265cd1cf7d04754f2fb683eaf5b21918263792fd714457127900c1d6d9bcd9 pool/main/t/termux-licenses/termux-licenses_2.2_all.deb
 0da3a24d558b93c92bcf8d611e0826a99ff96e396b148e6cdf33b47c47c57ff6 pool/main/liba/libandroid-shmem/libandroid-shmem_0.7_aarch64.deb libandroid-shmem.so
 f2f145d6135ad4843ac9670153be3e3944dc1e6f1736d46d2306c28f2b86f517 pool/main/liba/libandroid-support/libandroid-support_29-1_aarch64.deb libandroid-support.so
 53d0b84a7ba7459024257cb94d5b136fe13ef858567f65a8064b35950799f2ca pool/main/libc/libc++/libc++_30_aarch64.deb libc++_shared.so

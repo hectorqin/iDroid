@@ -39,6 +39,12 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
+  # The optional loader and ICD have private APK library names: neither replaces the
+  # system Vulkan loader. dpkg-deb/curl are needed the first time these binaries are staged.
+  if [ "${IDROID_APK_TURNIP:-1}" = 1 ]; then
+    python3 scripts/test-turnip-driver.py --apk "$O"
+    (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libidroid_tu_*.so assets/gpu/turnip)
+  fi
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
@@ -75,4 +81,5 @@ KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+"$BT/apksigner" verify "$O/idroid.apk"
 ls -l "$O/idroid.apk"
