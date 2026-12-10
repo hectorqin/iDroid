@@ -1,0 +1,6 @@
+cb620e33405e74b566cb05740dca488705cf0c475ec7f795fa333412211b6d92 pool/main/liba/libacl/libacl_2.4.0_aarch64.deb lib/libacl.so
+2276ae8adedf0db76c2f4ffc94cc4cceb2f4f5d78e021b54e2e046d1233e7826 pool/main/liba/libandroid-glob/libandroid-glob_0.6-3_aarch64.deb lib/libandroid-glob.so
+bd12262a7adbad8b827a9ac9d43576e9eb5ecf419abb5ba4cc4ba48a20b6b7b7 pool/main/liba/libandroid-selinux/libandroid-selinux_14.0.0.11-2_aarch64.deb lib/libandroid-selinux.so
+a1c6323eff4f660e16ae6f5832356444b3269c19a4f61146355a49e7c4be5ed1 pool/main/libi/libiconv/libiconv_1.19.1_aarch64.deb lib/libiconv.so
+c27995e5f52b8ecc9b8b3e662eb08e49f82a18bfd3f34343936acc7b23964724 pool/main/p/pcre2/pcre2_10.49_aarch64.deb lib/libpcre2-8.so
+a3847bc259b8654f621d36fa6345b1d6e93932e60e315e526eac2e3ecc5549ec pool/main/t/tar/tar_1.35-3_aarch64.deb bin/tar
