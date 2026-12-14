@@ -6,24 +6,24 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
-import android.graphics.Canvas;
-import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.os.Build;
-import android.os.SystemClock;
 import android.view.Gravity;
-import android.view.HapticFeedbackConstants;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
-import android.widget.ImageButton;
-import android.widget.ImageView;
+import android.widget.Button;
+import android.widget.ScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
 /** Guest actions shared by the settings entry and the optional panel button. */
 final class GuestQuickActions {
@@ -60,7 +60,7 @@ final class GuestQuickActions {
     private void updateButton() {
         boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
         if (show && floating == null) {
-            floating = new QuickButton(activity, prefs, background(24, 0xbc586273, 0xcc19212d), this::show, panel::home);
+            floating = new QuickButton(activity, prefs, this::show, panel::home);
             floating.attach(activity.findViewById(android.R.id.content));
         }
         if (floating != null) floating.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -75,37 +75,81 @@ final class GuestQuickActions {
         return ui.dp(size);
     }
 
-    private GradientDrawable background(int radius, int top, int bottom) {
-        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{top, bottom});
-        g.setCornerRadius(dp(radius));
-        g.setStroke(dp(1), 0x88ffffff);
-        return g;
-    }
-
-    private LinearLayout.LayoutParams cell() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(76), dp(52));
-        lp.setMargins(dp(4), dp(4), dp(4), dp(4));
-        return lp;
-    }
-
     private LinearLayout row(LinearLayout parent) {
         LinearLayout row = new LinearLayout(activity);
-        row.setGravity(Gravity.CENTER);
-        parent.addView(row);
+        row.setBaselineAligned(false);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        parent.addView(row, lp);
         return row;
     }
 
-    private ImageButton button(LinearLayout row, int icon, int label, Runnable action) {
-        ImageButton b = new ImageButton(activity);
-        b.setContentDescription(activity.getString(label));
-        b.setTooltipText(activity.getString(label));
-        b.setImageResource(icon);
-        b.setScaleType(ImageView.ScaleType.CENTER);
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x66ffffff),
-                background(17, 0x558f99a8, 0x50293442), null));
-        b.setOnClickListener(v -> { close(); action.run(); });
-        row.addView(b, cell());
-        return b;
+    // One focus target per tile. Let translated labels wrap and both cells grow to the taller one.
+    private Button tile(LinearLayout row, int label, int icon, int tint, Runnable action) {
+        Button button = new Button(activity);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextColor(tint == R.color.quick_restart ? activity.getColor(tint) : ui.textPrimary);
+        button.setTextSize(icon == 0 ? 14 : 13);
+        button.setGravity(Gravity.CENTER);
+        button.setMinimumWidth(0);
+        button.setMinWidth(0);
+        button.setMinHeight(dp(icon == 0 ? 48 : 64));
+        button.setStateListAnimator(null);
+        if (icon != 0) {
+            Drawable image = activity.getDrawable(icon).mutate();
+            image.setTint(activity.getColor(tint));
+            image.setBounds(0, 0, dp(21), dp(21));
+            button.setCompoundDrawables(null, image, null, null);
+            button.setCompoundDrawablePadding(dp(4));
+        }
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(activity.getColor(icon == 0 && label == R.string.nav_restart
+                ? R.color.quick_confirm : R.color.quick_tile));
+        background.setCornerRadius(dp(14));
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(activity.getColor(R.color.quick_ripple)),
+                background, null));
+        button.setPadding(dp(4), dp(8), dp(4), dp(8));
+        button.setOnClickListener(v -> {
+            close();
+            if (action != null) action.run();
+        });
+        LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, MATCH_PARENT, 1);
+        if (row.getChildCount() != 0) cell.setMarginStart(dp(6));
+        row.addView(button, cell);
+        return button;
+    }
+
+    private LinearLayout sheet(int title) {
+        dialog = new Dialog(activity, R.style.Idroid_Dialog);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(14), dp(12), dp(12));
+        TextView heading = ui.label(box, activity.getText(title), 16, ui.textPrimary);
+        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setPadding(dp(6), 0, dp(6), dp(4));
+        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(box);
+        dialog.setContentView(scroll);
+        dialog.setCanceledOnTouchOutside(true);
+        Window w = dialog.getWindow();
+        w.setBackgroundDrawable(ui.sheet(dp(24)));
+        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
+        int width = Math.min(dp(292), panel.getWidth() - dp(24));
+        w.setLayout(width > 0 ? width : dp(292), WRAP_CONTENT);
+        return box;
+    }
+
+    private void present(Runnable cleanup) {
+        dialog.setOnDismissListener(d -> {
+            if (cleanup != null) cleanup.run();
+            if (d == dialog) dialog = null;
+            updateButton();
+        });
+        dialog.show();
+        updateButton();
     }
 
     private void unavailable() {
@@ -118,7 +162,7 @@ final class GuestQuickActions {
 
     private String network() {
         ConnectivityManager cm = activity.getSystemService(ConnectivityManager.class);
-        NetworkCapabilities n = cm.getNetworkCapabilities(cm.getActiveNetwork());
+        NetworkCapabilities n = cm == null ? null : cm.getNetworkCapabilities(cm.getActiveNetwork());
         if (n == null) return activity.getString(R.string.nav_offline);
         String transport = n.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi"
                 : n.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? activity.getString(R.string.nav_mobile)
@@ -129,60 +173,65 @@ final class GuestQuickActions {
     }
 
     void show() {
-        if (restarting || (dialog != null && dialog.isShowing())) return;
-        dialog = new Dialog(activity);
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout box = new LinearLayout(activity);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(12), dp(12), dp(12), dp(12));
-        TextView net = new TextView(activity);
-        net.setGravity(Gravity.CENTER);
-        net.setTextColor(ui.textPrimary);
-        box.addView(net);
+        if (!active || restarting || (dialog != null && dialog.isShowing())) return;
+        LinearLayout box = sheet(R.string.nav_title);
+        LinearLayout first = row(box);
+        tile(first, R.string.nav_back, R.drawable.ic_tray_back, R.color.quick_navigation, () -> {
+            if (panel.backStart(0, panel.getHeight() / 2f)) panel.backEnd(true);
+        });
+        tile(first, R.string.nav_home, R.drawable.action_home, R.color.quick_navigation, panel::home);
+        LinearLayout second = row(box);
+        tile(second, R.string.nav_switcher, R.drawable.ic_tray_switcher, R.color.quick_navigation, panel::appSwitcher);
+        tile(second, R.string.nav_switch, R.drawable.nav_switch, R.color.quick_icon,
+                () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+
+        View divider = new View(activity);
+        divider.setBackgroundColor(activity.getColor(R.color.glass_line));
+        LinearLayout.LayoutParams rule = new LinearLayout.LayoutParams(MATCH_PARENT, dp(1));
+        rule.setMargins(dp(4), dp(12), dp(4), dp(6));
+        box.addView(divider, rule);
+        LinearLayout centers = row(box);
+        Button control = tile(centers, R.string.nav_control, R.drawable.nav_control, R.color.quick_icon,
+                () -> guest('C'));
+        // Keep the original hold shortcut as well as the now visible single-tap action.
+        control.setContentDescription(activity.getString(R.string.nav_control_hint));
+        control.setOnLongClickListener(v -> { close(); guest('N'); return true; });
+        tile(centers, R.string.nav_notifications, R.drawable.action_notifications, R.color.quick_icon,
+                () -> guest('N'));
+        LinearLayout settings = row(box);
+        tile(settings, R.string.nav_wifi, R.drawable.nav_wifi, R.color.quick_icon, () -> guest('W'));
+        tile(settings, R.string.nav_location, R.drawable.nav_location, R.color.quick_icon, () -> guest('L'));
+        LinearLayout last = row(box);
+        tile(last, R.string.nav_enable_assist, R.drawable.nav_assist, R.color.quick_icon, () -> guest('E'));
+        tile(last, R.string.nav_restart, R.drawable.nav_restart, R.color.quick_restart, this::confirmRestart);
+
+        TextView net = ui.label(box, "", 12, activity.getColor(R.color.quick_icon));
+        net.setPadding(dp(6), dp(10), dp(6), 0);
         Runnable refresh = new Runnable() {
             public void run() {
                 net.setText("Android · " + network());
                 net.postDelayed(this, 2000);
             }
         };
+        present(() -> net.removeCallbacks(refresh));
         refresh.run();
-        dialog.setOnDismissListener(d -> {
-            net.removeCallbacks(refresh);
-            if (d == dialog) dialog = null;
-            updateButton();
-        });
-        LinearLayout navigation = row(box);
-        button(navigation, R.drawable.ic_tray_back, R.string.nav_back, () -> {
-            if (panel.backStart(0, panel.getHeight() / 2f)) panel.backEnd(true);
-        });
-        button(navigation, R.drawable.ic_tray_switcher, R.string.nav_switcher, panel::appSwitcher);
-        LinearLayout top = row(box);
-        button(top, R.drawable.nav_assist, R.string.nav_enable_assist, () -> guest('E'));
-        ImageButton control = button(top, R.drawable.nav_control, R.string.nav_control, () -> guest('C'));
-        control.setContentDescription(activity.getString(R.string.nav_control_hint));
-        control.setOnLongClickListener(v -> { close(); guest('N'); return true; });
-        LinearLayout middle = row(box);
-        button(middle, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
-        button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
-        LinearLayout bottom = row(box);
-        button(bottom, R.drawable.nav_switch, R.string.nav_switch,
-                () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
-        bottom.addView(new HoldPower(), cell());
-        android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
-        scroll.addView(box);
-        dialog.setContentView(scroll);
-        Window w = dialog.getWindow();
-        w.setBackgroundDrawable(ui.sheet(dp(24)));
-        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
-        w.setLayout(dp(206), android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-        dialog.show();
-        updateButton();
+    }
+
+    private void confirmRestart() {
+        LinearLayout box = sheet(R.string.nav_confirm_restart);
+        TextView detail = ui.label(box, activity.getText(R.string.nav_restart_detail), 14, activity.getColor(R.color.quick_icon));
+        detail.setPadding(dp(6), dp(8), dp(6), dp(12));
+        LinearLayout buttons = row(box);
+        Button cancel = tile(buttons, android.R.string.cancel, 0, R.color.text_primary, null);
+        tile(buttons, R.string.nav_restart, 0, R.color.text_primary, this::restart);
+        present(null);
+        cancel.requestFocus();
     }
 
     private void restart() {
         if (restarting) return;
         restarting = true;
-        close();
+        updateButton();
         Context app = activity.getApplicationContext();
         new Thread(() -> {
             Kernel.restartPhone(app);
@@ -190,70 +239,5 @@ final class GuestQuickActions {
                 if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
             });
         }, "restart guest").start();
-    }
-
-    /** Release, leaving the tile, a second pointer or closing the dialog cancels the hold. */
-    private final class HoldPower extends ImageButton {
-        private static final long HOLD_MS = 1500;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private long since;
-        private final Runnable fire = () -> {
-            if (since == 0 || !isShown()) return;
-            cancel();
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-            restart();
-        };
-
-        HoldPower() {
-            super(activity);
-            setContentDescription(activity.getString(R.string.nav_restart));
-            setScaleType(ScaleType.CENTER);
-            setBackground(background(17, 0x666f4248, 0x60382026));
-            setImageResource(R.drawable.nav_restart);
-            setColorFilter(0xffff827c);
-            // Keyboard and accessibility users confirm in a dialog instead of holding the screen.
-            setOnClickListener(v -> new android.app.AlertDialog.Builder(activity)
-                    .setMessage(R.string.nav_confirm_restart)
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(android.R.string.ok, (d, which) -> restart()).show());
-        }
-
-        private void cancel() {
-            since = 0;
-            removeCallbacks(fire);
-            invalidate();
-        }
-
-        @Override protected void onDetachedFromWindow() { cancel(); super.onDetachedFromWindow(); }
-
-        @Override public boolean onTouchEvent(MotionEvent e) {
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    since = SystemClock.uptimeMillis();
-                    postDelayed(fire, HOLD_MS);
-                    invalidate();
-                    break;
-                case MotionEvent.ACTION_MOVE:
-                    if (e.getX() < 0 || e.getY() < 0 || e.getX() >= getWidth() || e.getY() >= getHeight()) cancel();
-                    break;
-                default: cancel();
-            }
-            return true;
-        }
-
-        @Override protected void onDraw(Canvas c) {
-            super.onDraw(c);
-            float r = dp(19), x = getWidth() / 2f, y = getHeight() / 2f;
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(2));
-            paint.setColor(0x75ffa9a4);
-            c.drawCircle(x, y, r, paint);
-            if (since != 0) {
-                paint.setColor(0xffff766e);
-                c.drawArc(x-r, y-r, x+r, y+r, -90, Math.min(360f,
-                        (SystemClock.uptimeMillis()-since) * 360f / HOLD_MS), false, paint);
-                postInvalidateOnAnimation();
-            }
-        }
     }
 }

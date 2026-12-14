@@ -3,9 +3,10 @@
     <string name="nav_wifi">Wi-Fi settings</string>
     <string name="nav_location">Location settings</string>
     <string name="nav_switch">Switch system</string>
-    <string name="nav_restart">Hold to restart iOS</string>
+    <string name="nav_restart">Restart iOS</string>
     <string name="nav_unavailable">Shortcut unavailable</string>
     <string name="nav_control">Control Center</string>
+    <string name="nav_notifications">Notification Center</string>
     <string name="nav_offline">Offline</string>
     <string name="nav_mobile">Cellular</string>
     <string name="nav_ethernet">Ethernet</string>
@@ -18,7 +19,9 @@
     <string name="nav_detail">AssistiveTouch, Wi-Fi, location and guest controls</string>
     <string name="nav_button">Floating quick actions button</string>
     <string name="nav_button_detail">Tap to open guest quick actions. Hold to go Home in iOS. Drag to move the button.</string>
-    <string name="nav_confirm_restart">Restart the current iOS guest?</string>
+    <string name="nav_confirm_restart">Restart iOS?</string>
+    <string name="nav_restart_detail">iOS will shut down and start again. Unsaved changes may be lost.</string>
     <string name="nav_back">Back</string>
+    <string name="nav_home">Home</string>
     <string name="nav_switcher">App Switcher</string>
 </resources>
