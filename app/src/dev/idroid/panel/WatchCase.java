@@ -722,6 +722,14 @@ final class WatchCase extends View {
         invalidate();
     }
 
+    // Settings replaces the panel link. The case buttons work as soon as its new
+    // connection is up, even while the Watch splash is still visible.
+    boolean tapButton(boolean crown) {
+        if (touching != 0 || crownDown || buttonDown) return false;
+        PanelLink current = link.get();
+        return current != null && current.tapKey(crown ? PanelLink.USAGE_HOME : PanelLink.USAGE_POWER);
+    }
+
     private void key(int usage, boolean down) {
         PanelLink l = link.get();
         if (l != null) l.key(usage, down);

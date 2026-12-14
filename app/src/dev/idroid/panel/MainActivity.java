@@ -133,6 +133,8 @@ public final class MainActivity extends Activity {
         }
         if (Kernel.phoneOff(this)) {
             setContentView(GuestQuickActions.powerOffPage(this));
+            // Stage a fresh share now. The guest reads the inbox when Start iOS boots it.
+            if (savedInstanceState == null) Installer.handle(this, getIntent());
             return;
         }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
@@ -216,6 +218,10 @@ public final class MainActivity extends Activity {
 
     private boolean pendingQuickActions;
     private boolean pendingMacQuickKeyboard;
+
+    boolean tapWatchButton(boolean crown) {
+        return watchCase != null && watchCase.tapButton(crown);
+    }
 
     void toggleMacQuickKeyboard() {
         if (macControls == null) return;

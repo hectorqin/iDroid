@@ -313,9 +313,10 @@ final class GuestQuickActions {
                         activity::toggleMacQuickKeyboard);
                 break;
             case WATCH:
-                tile(row, R.string.nav_watch_crown, R.drawable.action_crown, R.color.quick_navigation, panel::home);
+                tile(row, R.string.nav_watch_crown, R.drawable.action_crown, R.color.quick_navigation,
+                        () -> watchButton(true));
                 tile(row, R.string.nav_watch_side, R.drawable.action_side_button, R.color.quick_icon,
-                        panel::pressWatchSideButton);
+                        () -> watchButton(false));
                 break;
             default:
                 throw new IllegalStateException("No companion actions for " + device);
@@ -324,6 +325,10 @@ final class GuestQuickActions {
                 () -> SettingsActivity.open(activity, true));
         tile(row, R.string.nav_settings, R.drawable.action_settings, R.color.quick_icon,
                 () -> SettingsActivity.open(activity, false));
+    }
+
+    private void watchButton(boolean crown) {
+        if (!activity.tapWatchButton(crown)) unavailable();
     }
 
     private Button choice(LinearLayout row, int label, int tint, Runnable action) {

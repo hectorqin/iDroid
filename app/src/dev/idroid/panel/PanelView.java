@@ -1387,12 +1387,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         link.key(PanelLink.USAGE_HOME, false);
     }
 
-    void pressWatchSideButton() {
-        if (Device.current(getContext()) != Device.WATCH || !showsIos()) return;
-        link.key(PanelLink.USAGE_POWER, true);
-        link.key(PanelLink.USAGE_POWER, false);
-    }
-
     /** iOS is on the panel, to take a back gesture. */
     boolean showsIos() {
         if (link == null || !panelOn || waking) return false;
