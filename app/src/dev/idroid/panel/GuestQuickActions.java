@@ -11,6 +11,8 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -39,7 +41,7 @@ final class GuestQuickActions {
     };
     private QuickButton floating;
     private boolean active;
-    private Dialog dialog;
+    private Sheet dialog;
     private boolean changingPower;
 
     GuestQuickActions(MainActivity activity, PanelView panel, Device device) {
@@ -99,8 +101,56 @@ final class GuestQuickActions {
     }
 
     private int sheetWidth() {
-        int available = panel.getWidth() - dp(24);
-        return available > 0 ? Math.min(dp(328), available) : dp(328);
+        int width = panel.getWidth();
+        if (width <= 0) return dp(328);  // The first layout will set the actual width.
+        // Keep one 48dp target plus its margins and the sheet padding, space permitting.
+        int minimum = dp(48) + 2 * (dp(4) + dp(9));
+        return Math.min(dp(328), Math.min(width, Math.max(minimum, width - dp(24))));
+    }
+
+    /** Listeners belong to this dialog, never to the one that happens to be open next. */
+    private final class Sheet extends Dialog {
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private ImageButton wifi;
+        private final View.OnLayoutChangeListener resize = (v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (dialog != this || !isShowing()) return;
+            int width = sheetWidth();
+            Window window = getWindow();
+            if (window.getAttributes().width != width) window.setLayout(width, WRAP_CONTENT);
+        };
+        private final Runnable refresh = new Runnable() {
+            @Override public void run() {
+                if (dialog != Sheet.this || !active || !isShowing()) return;
+                updateWifi();
+            }
+        };
+
+        Sheet() {
+            super(activity, R.style.Idroid_Dialog);
+        }
+
+        private void updateWifi() {
+            String name = activity.getString(R.string.nav_wifi_status,
+                    activity.getString(R.string.nav_wifi), network());
+            // Do not re-announce the same status to a screen reader on every tick.
+            if (!name.equals(wifi.getContentDescription())) {
+                wifi.setContentDescription(name);
+                wifi.setTooltipText(name);
+            }
+            main.postDelayed(refresh, 2000);
+        }
+
+        @Override protected void onStart() {
+            super.onStart();
+            panel.addOnLayoutChangeListener(resize);
+            if (wifi != null) updateWifi();
+        }
+
+        @Override protected void onStop() {
+            main.removeCallbacks(refresh);
+            panel.removeOnLayoutChangeListener(resize);
+            super.onStop();
+        }
     }
 
     private GridLayout grid(LinearLayout box) {
@@ -108,9 +158,26 @@ final class GuestQuickActions {
     }
 
     private GridLayout grid(LinearLayout box, int columns) {
-        GridLayout grid = new GridLayout(activity);
-        // In a narrow split window, wrap in pairs rather than shrink the touch targets.
-        grid.setColumnCount(sheetWidth() < dp(248) ? 2 : columns);
+        GridLayout grid = new GridLayout(activity) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int width = MeasureSpec.getSize(widthSpec);
+                if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED && width > 0) {
+                    // Measure the actual grid, after window insets and the sheet's 9dp padding.
+                    int cell = dp(48) + 2 * dp(4);
+                    int count = width < 2 * cell ? 1
+                            : width < Math.max(dp(230), columns * cell) ? 2 : columns;
+                    if (getColumnCount() != count) {
+                        // GridLayout writes resolved spans into each child's LayoutParams.
+                        // Clear them before shrinking, keeping the same views and focus.
+                        for (int i = 0; i < getChildCount(); i++)
+                            getChildAt(i).setLayoutParams(tileParams());
+                        setColumnCount(count);
+                    }
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        grid.setColumnCount(columns);
         grid.setMotionEventSplittingEnabled(false);
         box.addView(grid, MATCH_PARENT, WRAP_CONTENT);
         return grid;
@@ -119,10 +186,11 @@ final class GuestQuickActions {
     private void tile(GridLayout grid, int label, int icon, int tint, Runnable action) {
         Dialog owner = dialog;
         ImageButton button = new ImageButton(activity);
-        String name = activity.getString(label);
-        if (label == R.string.nav_wifi) name = activity.getString(R.string.nav_wifi_status, name, network());
-        button.setContentDescription(name);
-        button.setTooltipText(name);
+        if (label == R.string.nav_wifi) dialog.wifi = button;
+        else {
+            button.setContentDescription(activity.getString(label));
+            button.setTooltipText(button.getContentDescription());
+        }
         button.setImageResource(icon);
         button.setColorFilter(activity.getColor(tint));
         button.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -130,16 +198,20 @@ final class GuestQuickActions {
         button.setBackground(background(tint));
         button.setPadding(dp(8), dp(16), dp(8), dp(16));
         button.setOnClickListener(v -> select(owner, action));
+        grid.addView(button, tileParams());
+    }
+
+    private GridLayout.LayoutParams tileParams() {
         GridLayout.LayoutParams cell = new GridLayout.LayoutParams();
         cell.width = 0;
         cell.height = dp(60);
         cell.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, GridLayout.FILL, 1f);
         cell.setMargins(dp(4), dp(4), dp(4), dp(4));
-        grid.addView(button, cell);
+        return cell;
     }
 
     private LinearLayout sheet(int title) {
-        dialog = new Dialog(activity, R.style.Idroid_Dialog);
+        dialog = new Sheet();
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setTitle(title);
         LinearLayout box = new LinearLayout(activity);
