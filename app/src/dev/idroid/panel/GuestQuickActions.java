@@ -3,11 +3,9 @@ package dev.idroid.panel;
 
 import android.app.Dialog;
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
@@ -17,8 +15,11 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.widget.Button;
-import android.widget.ScrollView;
+import android.widget.GridLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -38,7 +39,7 @@ final class GuestQuickActions {
     private QuickButton floating;
     private boolean active;
     private Dialog dialog;
-    private boolean restarting;
+    private boolean changingPower;
 
     GuestQuickActions(MainActivity activity, PanelView panel) {
         this.panel = panel;
@@ -58,7 +59,7 @@ final class GuestQuickActions {
     }
 
     private void updateButton() {
-        boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
+        boolean show = active && !changingPower && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
         if (show && floating == null) {
             floating = new QuickButton(activity, prefs, this::show, panel::home);
             floating.attach(activity.findViewById(android.R.id.content));
@@ -75,76 +76,82 @@ final class GuestQuickActions {
         return ui.dp(size);
     }
 
-    private LinearLayout row(LinearLayout parent) {
-        LinearLayout row = new LinearLayout(activity);
-        row.setBaselineAligned(false);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
-        lp.topMargin = dp(6);
-        parent.addView(row, lp);
-        return row;
+    // A delayed click (or a second finger) must not dismiss a newer dialog or confirm it.
+    private void select(Dialog owner, Runnable action) {
+        if (!active || changingPower || owner != dialog || !owner.isShowing()) return;
+        close();
+        if (action != null) action.run();
     }
 
-    // One focus target per tile. Let translated labels wrap and both cells grow to the taller one.
-    private Button tile(LinearLayout row, int label, int icon, int tint, Runnable action) {
-        Button button = new Button(activity);
-        button.setText(label);
-        button.setAllCaps(false);
-        button.setTextColor(tint == R.color.quick_restart ? activity.getColor(tint) : ui.textPrimary);
-        button.setTextSize(icon == 0 ? 14 : 13);
-        button.setGravity(Gravity.CENTER);
-        button.setMinimumWidth(0);
-        button.setMinWidth(0);
-        button.setMinHeight(dp(icon == 0 ? 48 : 64));
+    private RippleDrawable background(int tint) {
+        int fill = tint == R.color.quick_navigation ? R.color.quick_navigation_tile
+                : tint == R.color.quick_restart ? R.color.quick_restart_tile
+                : tint == R.color.quick_shutdown ? R.color.quick_shutdown_tile : R.color.quick_tile;
+        GradientDrawable tile = new GradientDrawable();
+        tile.setColor(activity.getColor(fill));
+        tile.setCornerRadius(dp(16));
+        tile.setStroke(Math.max(1, dp(1)), (activity.getColor(tint) & 0x00ffffff)
+                | (fill == R.color.quick_tile ? 0x0f000000 : 0x26000000));
+        return new RippleDrawable(ColorStateList.valueOf(activity.getColor(R.color.quick_ripple)), tile, null);
+    }
+
+    private int sheetWidth() {
+        int available = panel.getWidth() - dp(24);
+        return available > 0 ? Math.min(dp(328), available) : dp(328);
+    }
+
+    private GridLayout grid(LinearLayout box) {
+        GridLayout grid = new GridLayout(activity);
+        // In a narrow split window, wrap in pairs rather than shrink the touch targets.
+        grid.setColumnCount(sheetWidth() < dp(248) ? 2 : 4);
+        grid.setMotionEventSplittingEnabled(false);
+        box.addView(grid, MATCH_PARENT, WRAP_CONTENT);
+        return grid;
+    }
+
+    private void tile(GridLayout grid, int label, int icon, int tint, Runnable action) {
+        Dialog owner = dialog;
+        ImageButton button = new ImageButton(activity);
+        String name = activity.getString(label);
+        if (label == R.string.nav_wifi) name = activity.getString(R.string.nav_wifi_status, name, network());
+        button.setContentDescription(name);
+        button.setTooltipText(name);
+        button.setImageResource(icon);
+        button.setColorFilter(activity.getColor(tint));
+        button.setScaleType(ImageView.ScaleType.FIT_CENTER);
         button.setStateListAnimator(null);
-        if (icon != 0) {
-            Drawable image = activity.getDrawable(icon).mutate();
-            image.setTint(activity.getColor(tint));
-            image.setBounds(0, 0, dp(21), dp(21));
-            button.setCompoundDrawables(null, image, null, null);
-            button.setCompoundDrawablePadding(dp(4));
-        }
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(activity.getColor(icon == 0 && label == R.string.nav_restart
-                ? R.color.quick_confirm : R.color.quick_tile));
-        background.setCornerRadius(dp(14));
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(activity.getColor(R.color.quick_ripple)),
-                background, null));
-        button.setPadding(dp(4), dp(8), dp(4), dp(8));
-        button.setOnClickListener(v -> {
-            close();
-            if (action != null) action.run();
-        });
-        LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, MATCH_PARENT, 1);
-        if (row.getChildCount() != 0) cell.setMarginStart(dp(6));
-        row.addView(button, cell);
-        return button;
+        button.setBackground(background(tint));
+        button.setPadding(dp(8), dp(16), dp(8), dp(16));
+        button.setOnClickListener(v -> select(owner, action));
+        GridLayout.LayoutParams cell = new GridLayout.LayoutParams();
+        cell.width = 0;
+        cell.height = dp(60);
+        cell.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, GridLayout.FILL, 1f);
+        cell.setMargins(dp(4), dp(4), dp(4), dp(4));
+        grid.addView(button, cell);
     }
 
     private LinearLayout sheet(int title) {
         dialog = new Dialog(activity, R.style.Idroid_Dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setTitle(title);
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(12), dp(14), dp(12), dp(12));
-        TextView heading = ui.label(box, activity.getText(title), 16, ui.textPrimary);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        heading.setPadding(dp(6), 0, dp(6), dp(4));
-        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        box.setMotionEventSplittingEnabled(false);
+        if (Build.VERSION.SDK_INT >= 28) box.setAccessibilityPaneTitle(activity.getText(title));
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(box);
         dialog.setContentView(scroll);
         dialog.setCanceledOnTouchOutside(true);
         Window w = dialog.getWindow();
-        w.setBackgroundDrawable(ui.sheet(dp(24)));
+        w.setBackgroundDrawable(ui.sheet(dp(26)));
         if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
-        int width = Math.min(dp(292), panel.getWidth() - dp(24));
-        w.setLayout(width > 0 ? width : dp(292), WRAP_CONTENT);
+        w.setLayout(sheetWidth(), WRAP_CONTENT);
         return box;
     }
 
-    private void present(Runnable cleanup) {
+    private void present() {
         dialog.setOnDismissListener(d -> {
-            if (cleanup != null) cleanup.run();
             if (d == dialog) dialog = null;
             updateButton();
         });
@@ -173,71 +180,132 @@ final class GuestQuickActions {
     }
 
     void show() {
-        if (!active || restarting || (dialog != null && dialog.isShowing())) return;
+        if (!active || changingPower || (dialog != null && dialog.isShowing())) return;
         LinearLayout box = sheet(R.string.nav_title);
-        LinearLayout first = row(box);
-        tile(first, R.string.nav_back, R.drawable.ic_tray_back, R.color.quick_navigation, () -> {
+        box.setPadding(dp(9), dp(9), dp(9), dp(9));
+        GridLayout nav = grid(box);
+        tile(nav, R.string.nav_back, R.drawable.ic_tray_back, R.color.quick_navigation, () -> {
             if (panel.backStart(0, panel.getHeight() / 2f)) panel.backEnd(true);
         });
-        tile(first, R.string.nav_home, R.drawable.action_home, R.color.quick_navigation, panel::home);
-        LinearLayout second = row(box);
-        tile(second, R.string.nav_switcher, R.drawable.ic_tray_switcher, R.color.quick_navigation, panel::appSwitcher);
-        tile(second, R.string.nav_switch, R.drawable.nav_switch, R.color.quick_icon,
-                () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        tile(nav, R.string.nav_home, R.drawable.action_home, R.color.quick_navigation, panel::home);
+        tile(nav, R.string.nav_switcher, R.drawable.ic_tray_switcher, R.color.quick_navigation, panel::appSwitcher);
+        tile(nav, R.string.nav_switch, R.drawable.nav_switch, R.color.quick_icon,
+                () -> SettingsActivity.open(activity, true));
 
         View divider = new View(activity);
-        divider.setBackgroundColor(activity.getColor(R.color.glass_line));
+        divider.setBackgroundColor(activity.getColor(R.color.quick_divider));
         LinearLayout.LayoutParams rule = new LinearLayout.LayoutParams(MATCH_PARENT, dp(1));
-        rule.setMargins(dp(4), dp(12), dp(4), dp(6));
+        rule.setMargins(dp(8), dp(8), dp(8), dp(8));
         box.addView(divider, rule);
-        LinearLayout centers = row(box);
-        Button control = tile(centers, R.string.nav_control, R.drawable.nav_control, R.color.quick_icon,
-                () -> guest('C'));
-        // Keep the original hold shortcut as well as the now visible single-tap action.
-        control.setContentDescription(activity.getString(R.string.nav_control_hint));
-        control.setOnLongClickListener(v -> { close(); guest('N'); return true; });
-        tile(centers, R.string.nav_notifications, R.drawable.action_notifications, R.color.quick_icon,
-                () -> guest('N'));
-        LinearLayout settings = row(box);
-        tile(settings, R.string.nav_wifi, R.drawable.nav_wifi, R.color.quick_icon, () -> guest('W'));
-        tile(settings, R.string.nav_location, R.drawable.nav_location, R.color.quick_icon, () -> guest('L'));
-        LinearLayout last = row(box);
-        tile(last, R.string.nav_enable_assist, R.drawable.nav_assist, R.color.quick_icon, () -> guest('E'));
-        tile(last, R.string.nav_restart, R.drawable.nav_restart, R.color.quick_restart, this::confirmRestart);
 
-        TextView net = ui.label(box, "", 12, activity.getColor(R.color.quick_icon));
-        net.setPadding(dp(6), dp(10), dp(6), 0);
-        Runnable refresh = new Runnable() {
-            public void run() {
-                net.setText("Android · " + network());
-                net.postDelayed(this, 2000);
-            }
-        };
-        present(() -> net.removeCallbacks(refresh));
-        refresh.run();
+        GridLayout tools = grid(box);
+        tile(tools, R.string.nav_control, R.drawable.nav_control, R.color.quick_icon,
+                () -> guest('C'));
+        tile(tools, R.string.nav_notifications, R.drawable.action_notifications, R.color.quick_icon,
+                () -> guest('N'));
+        tile(tools, R.string.nav_wifi, R.drawable.nav_wifi, R.color.quick_icon, () -> guest('W'));
+        tile(tools, R.string.nav_location, R.drawable.nav_location, R.color.quick_icon, () -> guest('L'));
+        tile(tools, R.string.nav_enable_assist, R.drawable.nav_assist, R.color.quick_icon, () -> guest('E'));
+        tile(tools, R.string.nav_settings, R.drawable.action_settings, R.color.quick_icon,
+                () -> SettingsActivity.open(activity, false));
+        tile(tools, R.string.nav_restart, R.drawable.action_restart, R.color.quick_restart,
+                () -> confirmPower(true));
+        tile(tools, R.string.nav_shutdown, R.drawable.action_shutdown, R.color.quick_shutdown,
+                () -> confirmPower(false));
+        present();
     }
 
-    private void confirmRestart() {
-        LinearLayout box = sheet(R.string.nav_confirm_restart);
-        TextView detail = ui.label(box, activity.getText(R.string.nav_restart_detail), 14, activity.getColor(R.color.quick_icon));
-        detail.setPadding(dp(6), dp(8), dp(6), dp(12));
-        LinearLayout buttons = row(box);
-        Button cancel = tile(buttons, android.R.string.cancel, 0, R.color.text_primary, null);
-        tile(buttons, R.string.nav_restart, 0, R.color.text_primary, this::restart);
-        present(null);
+    private Button choice(LinearLayout row, int label, int tint, Runnable action) {
+        Dialog owner = dialog;
+        Button button = new Button(activity);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextColor(activity.getColor(tint));
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setMinHeight(dp(48));
+        button.setStateListAnimator(null);
+        button.setBackground(background(tint));
+        button.setPadding(dp(6), dp(8), dp(6), dp(8));
+        button.setOnClickListener(v -> select(owner, action));
+        LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, MATCH_PARENT, 1);
+        if (row.getChildCount() != 0) cell.setMarginStart(dp(8));
+        row.addView(button, cell);
+        return button;
+    }
+
+    private void confirmPower(boolean restart) {
+        int boot = Kernel.generation();
+        int title = restart ? R.string.nav_confirm_restart : R.string.nav_confirm_shutdown;
+        int detail = restart ? R.string.nav_restart_detail : R.string.nav_shutdown_detail;
+        LinearLayout box = sheet(title);
+        box.setPadding(dp(18), dp(18), dp(18), dp(18));
+        TextView heading = ui.label(box, activity.getText(title), 19, ui.textPrimary);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        ui.label(box, activity.getText(detail), 14, activity.getColor(R.color.quick_icon))
+                .setPadding(0, dp(8), 0, dp(16));
+        LinearLayout buttons = new LinearLayout(activity);
+        buttons.setBaselineAligned(false);
+        buttons.setMotionEventSplittingEnabled(false);
+        box.addView(buttons, MATCH_PARENT, WRAP_CONTENT);
+        Button cancel = choice(buttons, android.R.string.cancel, R.color.text_primary, null);
+        choice(buttons, restart ? R.string.nav_restart : R.string.nav_shutdown,
+                restart ? R.color.quick_restart : R.color.quick_shutdown,
+                () -> changePower(boot, restart));
+        present();
         cancel.requestFocus();
     }
 
-    private void restart() {
-        if (restarting) return;
-        restarting = true;
+    private void changePower(int boot, boolean restart) {
+        changingPower = true;
         updateButton();
         Context app = activity.getApplicationContext();
         new Thread(() -> {
-            Kernel.restartPhone(app);
+            Kernel.PowerResult result = Kernel.changePhonePower(app, boot, restart);
             activity.runOnUiThread(() -> {
-                if (!activity.isFinishing() && !activity.isDestroyed()) activity.recreate();
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                if (result == Kernel.PowerResult.CHANGED) {
+                    activity.recreate();
+                    return;
+                }
+                changingPower = false;
+                updateButton();
+                if (result == Kernel.PowerResult.BOOT_FAILED) {
+                    // Do not recreate here: onStart would retry the failed boot and hide the error.
+                    panel.showFailure(activity.getString(R.string.status_failed),
+                            activity.getString(R.string.status_failed_detail));
+                } else if (result == Kernel.PowerResult.STOP_FAILED) {
+                    Toast.makeText(activity, R.string.nav_stop_failed, Toast.LENGTH_LONG).show();
+                } else unavailable();
             });
-        }, "restart guest").start();
+        }, restart ? "restart guest" : "shut down guest").start();
+    }
+
+    /** The host panel stays available after an explicit shutdown, without starting its links. */
+    static View powerOffPage(MainActivity activity) {
+        Ui ui = new Ui(activity);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(ui.bg);
+        LinearLayout page = new LinearLayout(activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setGravity(Gravity.CENTER);
+        page.setPadding(ui.dp(24), ui.dp(24), ui.dp(24), ui.dp(24));
+        scroll.addView(page);
+        ImageView icon = new ImageView(activity);
+        icon.setImageResource(R.drawable.action_shutdown);
+        icon.setColorFilter(activity.getColor(R.color.quick_navigation));
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        page.addView(icon, ui.dp(48), ui.dp(48));
+        ui.label(page, activity.getText(R.string.nav_off), 22, ui.textPrimary)
+                .setPadding(0, ui.dp(16), 0, ui.dp(12));
+        Button start = ui.button(page, activity.getString(R.string.nav_start), v -> {
+            v.setEnabled(false);
+            Kernel.powerOnPhone();
+            activity.recreate();
+        });
+        ui.primary(start);
+        return scroll;
     }
 }

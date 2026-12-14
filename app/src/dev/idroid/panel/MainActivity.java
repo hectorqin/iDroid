@@ -131,6 +131,10 @@ public final class MainActivity extends Activity {
             finish();
             return;
         }
+        if (Kernel.phoneOff(this)) {
+            setContentView(GuestQuickActions.powerOffPage(this));
+            return;
+        }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         if (Device.current(this).ios()) WifiLink.start(this);
@@ -199,7 +203,7 @@ public final class MainActivity extends Activity {
             if (!isFinishing() && !isDestroyed()) recreate();
             return;
         }
-        if (hasWindowFocus()) GuestClipboard.onPanelFocus(this);
+        if (panel != null && hasWindowFocus()) GuestClipboard.onPanelFocus(this);
         Installer.handle(this, intent);
         handleQuickActions(intent);
     }
@@ -330,6 +334,7 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (panel == null) return super.dispatchKeyEvent(e);
         if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
             return true;
@@ -581,6 +586,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (panel == null) return;
         resumed = true;
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
@@ -640,6 +646,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (panel == null) return;
         View decor = getWindow().peekDecorView();
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
@@ -660,6 +667,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (panel == null) return;
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
         // Seed the phone's ringer position before starting the boot thread so
@@ -673,6 +681,13 @@ public final class MainActivity extends Activity {
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
             Kernel.State state = Kernel.boot(app);
+            if (state == Kernel.State.POWERED_OFF) {
+                // This activity came back while a confirmed shutdown was running.
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && Kernel.phoneOff(this)) recreate();
+                });
+                return;
+            }
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             int port = Kernel.panelPort;
@@ -813,6 +828,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (panel == null) {
+            super.onStop();
+            return;
+        }
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
         if (macControls != null) macControls.releaseAllModifiers();

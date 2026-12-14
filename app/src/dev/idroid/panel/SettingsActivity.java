@@ -44,7 +44,23 @@ import java.io.InputStream;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, DEVICES, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+
+    private static final String SHOW_DEVICES = "dev.idroid.panel.SHOW_DEVICES";
+
+    static void open(Activity from, boolean devices) {
+        Intent intent = new Intent(from, SettingsActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (devices) intent.setAction(SHOW_DEVICES);
+        from.startActivity(intent);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        go(SHOW_DEVICES.equals(intent.getAction()) ? Page.DEVICES : Page.MAIN);
+    }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -164,6 +180,8 @@ public final class SettingsActivity extends Activity {
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             textAsset = saved.getString("text");
             showDesktopSetup = saved.getBoolean("desktop_setup", false);
+        } else if (SHOW_DEVICES.equals(getIntent().getAction())) {
+            page = Page.DEVICES;
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
         render();
@@ -208,6 +226,10 @@ public final class SettingsActivity extends Activity {
         updateDetail = logsDetail = desktopDetail = null;
         switch (page) {
             case MAIN: main(); break;
+            case DEVICES:
+                title.setText(R.string.nav_switch);
+                deviceRows(group(null));
+                break;
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
@@ -216,6 +238,14 @@ public final class SettingsActivity extends Activity {
     }
 
     // ---- the pages ----
+
+    private void deviceRows(LinearLayout group) {
+        for (Device d : Device.listed()) {
+            boolean now = d == Device.current(this);
+            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            row(group, d.name, detail, v -> { if (!now) switchTo(d); });
+        }
+    }
 
     private void main() {
         title.setText(R.string.settings_title);
@@ -230,11 +260,7 @@ public final class SettingsActivity extends Activity {
         ui.footer(g, getString(R.string.settings_beta_note));
         g = group(getString(R.string.settings_device));
         Device current = Device.current(this);
-        for (Device d : Device.listed()) {
-            boolean now = d == current;
-            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
-            row(g, d.name, detail, v -> { if (!now) switchTo(d); });
-        }
+        deviceRows(g);
         if (current == Device.MAC) {
             LinearLayout desktop = group(null);
             desktopDetail = row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
