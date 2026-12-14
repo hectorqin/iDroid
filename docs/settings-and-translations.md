@@ -13,7 +13,7 @@ can use the same groups. On a branch with a single list, put the row beside its 
 | Group | Examples | When to show it |
 | --- | --- | --- |
 | Device | Switch system, watch charger | All devices. Charger only on Watch |
-| Navigation | Quick actions, floating button, picture in picture, Android navigation bar | iPhone. Check PiP support and Android version for the respective controls |
+| Navigation | Quick actions, floating button, picture in picture, Android navigation bar | Quick actions and floating button for all devices; available actions follow the guest. PiP and Android navigation bar on iPhone only; check PiP support and Android version |
 | Apps | Install an IPA, install history, clipboard | iPhone and iPad. Clipboard only on iPhone |
 | Display and graphics | Brightness, refresh rate, interface size, rendering quality, advanced graphics | All devices. Size and quality only on iPhone. Turnip mode only in builds carrying the driver and shim |
 | Diagnostics and support | Network check, feedback, share logs, developer diagnostics | All devices. Network check and app crash reports only on iPhone and iPad |

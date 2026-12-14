@@ -31,6 +31,7 @@ final class GuestQuickActions {
     static final String ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS";
     private final MainActivity activity;
     private final PanelView panel;
+    private final Device device;
     private final Ui ui;
     private final SharedPreferences prefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener changed = (p, key) -> {
@@ -41,9 +42,10 @@ final class GuestQuickActions {
     private Dialog dialog;
     private boolean changingPower;
 
-    GuestQuickActions(MainActivity activity, PanelView panel) {
+    GuestQuickActions(MainActivity activity, PanelView panel, Device device) {
         this.panel = panel;
         this.activity = activity;
+        this.device = device;
         ui = new Ui(activity);
         prefs = activity.getSharedPreferences("panel", Context.MODE_PRIVATE);
     }
@@ -61,7 +63,7 @@ final class GuestQuickActions {
     private void updateButton() {
         boolean show = active && !changingPower && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
         if (show && floating == null) {
-            floating = new QuickButton(activity, prefs, this::show, panel::home);
+            floating = new QuickButton(activity, prefs, this::show, device == Device.PHONE ? panel::home : null);
             floating.attach(activity.findViewById(android.R.id.content));
         }
         if (floating != null) floating.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -78,7 +80,8 @@ final class GuestQuickActions {
 
     // A delayed click (or a second finger) must not dismiss a newer dialog or confirm it.
     private void select(Dialog owner, Runnable action) {
-        if (!active || changingPower || owner != dialog || !owner.isShowing()) return;
+        if (!active || changingPower || Device.current(activity) != device
+                || owner != dialog || !owner.isShowing()) return;
         close();
         if (action != null) action.run();
     }
@@ -101,9 +104,13 @@ final class GuestQuickActions {
     }
 
     private GridLayout grid(LinearLayout box) {
+        return grid(box, 4);
+    }
+
+    private GridLayout grid(LinearLayout box, int columns) {
         GridLayout grid = new GridLayout(activity);
         // In a narrow split window, wrap in pairs rather than shrink the touch targets.
-        grid.setColumnCount(sheetWidth() < dp(248) ? 2 : 4);
+        grid.setColumnCount(sheetWidth() < dp(248) ? 2 : columns);
         grid.setMotionEventSplittingEnabled(false);
         box.addView(grid, MATCH_PARENT, WRAP_CONTENT);
         return grid;
@@ -164,7 +171,7 @@ final class GuestQuickActions {
     }
 
     private void guest(char command) {
-        if (!Installer.quickAction(activity, (byte)command)) unavailable();
+        if (device != Device.PHONE || !Installer.quickAction(activity, (byte)command)) unavailable();
     }
 
     private String network() {
@@ -180,9 +187,15 @@ final class GuestQuickActions {
     }
 
     void show() {
-        if (!active || changingPower || (dialog != null && dialog.isShowing())) return;
+        if (!active || changingPower || Device.current(activity) != device
+                || (dialog != null && dialog.isShowing())) return;
         LinearLayout box = sheet(R.string.nav_title);
         box.setPadding(dp(9), dp(9), dp(9), dp(9));
+        if (device != Device.PHONE) {
+            companionActions(box);
+            present();
+            return;
+        }
         GridLayout nav = grid(box);
         tile(nav, R.string.nav_back, R.drawable.ic_tray_back, R.color.quick_navigation, () -> {
             if (panel.backStart(0, panel.getHeight() / 2f)) panel.backEnd(true);
@@ -213,6 +226,32 @@ final class GuestQuickActions {
         tile(tools, R.string.nav_shutdown, R.drawable.action_shutdown, R.color.quick_shutdown,
                 () -> confirmPower(false));
         present();
+    }
+
+    // Other systems use their own panel controls; never forward them to the iPhone helper.
+    private void companionActions(LinearLayout box) {
+        GridLayout row = grid(box, device == Device.MAC ? 3 : 4);
+        switch (device) {
+            case PAD:
+                tile(row, R.string.nav_home, R.drawable.action_home, R.color.quick_navigation, panel::home);
+                tile(row, panel.padZoomLabel(), R.drawable.action_zoom, R.color.quick_icon, panel::togglePadZoom);
+                break;
+            case MAC:
+                tile(row, R.string.nav_mac_keyboard, R.drawable.action_keyboard, R.color.quick_icon,
+                        activity::toggleMacQuickKeyboard);
+                break;
+            case WATCH:
+                tile(row, R.string.nav_watch_crown, R.drawable.action_crown, R.color.quick_navigation, panel::home);
+                tile(row, R.string.nav_watch_side, R.drawable.action_side_button, R.color.quick_icon,
+                        panel::pressWatchSideButton);
+                break;
+            default:
+                throw new IllegalStateException("No companion actions for " + device);
+        }
+        tile(row, R.string.nav_switch, R.drawable.nav_switch, R.color.quick_icon,
+                () -> SettingsActivity.open(activity, true));
+        tile(row, R.string.nav_settings, R.drawable.action_settings, R.color.quick_icon,
+                () -> SettingsActivity.open(activity, false));
     }
 
     private Button choice(LinearLayout row, int label, int tint, Runnable action) {

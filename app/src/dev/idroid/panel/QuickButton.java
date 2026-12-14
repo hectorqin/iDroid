@@ -40,7 +40,7 @@ final class QuickButton extends FrameLayout {
         button.setScaleType(ImageButton.ScaleType.CENTER);
         button.setContentDescription(context.getString(R.string.nav_title));
         button.setOnClickListener(v -> show.run());
-        button.setOnLongClickListener(v -> { home.run(); return true; });
+        if (home != null) button.setOnLongClickListener(v -> { home.run(); return true; });
         button.setOnTouchListener(this::touch);
         int size = Math.round(48 * density);
         addView(button, size, size);
@@ -108,7 +108,7 @@ final class QuickButton extends FrameLayout {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             v.removeCallbacks(hold);
-            v.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
+            if (v.isLongClickable()) v.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
             tracking = true;
             dragging = false;
             downX = event.getRawX();

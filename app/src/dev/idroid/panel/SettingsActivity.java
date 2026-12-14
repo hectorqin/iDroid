@@ -360,10 +360,11 @@ public final class SettingsActivity extends Activity {
                     R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
-        if (Device.current(this) == Device.PHONE) {
-            // The features of the running iOS, apart from how it is shown.
+        {
+            // The action menu follows the running guest; iPhone-only features stay separate.
             LinearLayout guest = group(null);
-            row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
+            row(guest, getString(R.string.nav_title),
+                    getString(current == Device.PHONE ? R.string.nav_detail : R.string.nav_detail_system), v -> {
                 startActivity(new android.content.Intent(this, MainActivity.class)
                         .setAction(GuestQuickActions.ACTION)
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
@@ -371,13 +372,16 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
+            ui.switchRow(guest, getString(R.string.nav_button), getString(current == Device.PHONE
+                            ? R.string.nav_button_detail : R.string.nav_button_detail_system),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
-            ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
-                    prefs.getBoolean(CameraLink.ENABLED, true),
-                    (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
-            row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+            if (current == Device.PHONE) {
+                ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
+                        prefs.getBoolean(CameraLink.ENABLED, true),
+                        (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
+                row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+            }
         }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
