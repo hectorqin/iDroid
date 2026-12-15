@@ -174,6 +174,12 @@ public final class MainActivity extends Activity {
             finish();
             return;
         }
+        if (Kernel.phoneOff(this)) {
+            setContentView(GuestQuickActions.powerOffPage(this));
+            // Stage a fresh share now. The guest reads the inbox when Start iOS boots it.
+            if (savedInstanceState == null) Installer.handle(this, getIntent());
+            return;
+        }
         displayManager = getSystemService(DisplayManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
@@ -254,10 +260,8 @@ public final class MainActivity extends Activity {
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
-        if (device == Device.PHONE) {
-            quickActions = new GuestQuickActions(this, panel);
-            bootHelp = new BootHelp(this);
-        }
+        quickActions = new GuestQuickActions(this, panel, device);
+        if (device == Device.PHONE) bootHelp = new BootHelp(this);
         if (savedInstanceState == null) handleQuickActions(getIntent());
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
@@ -269,7 +273,7 @@ public final class MainActivity extends Activity {
             if (!isFinishing() && !isDestroyed()) recreate();
             return;
         }
-        if (hasWindowFocus()) GuestClipboard.onPanelFocus(this);
+        if (panel != null && hasWindowFocus()) GuestClipboard.onPanelFocus(this);
         Installer.handle(this, intent);
         handleQuickActions(intent);
     }
@@ -281,6 +285,17 @@ public final class MainActivity extends Activity {
     }
 
     private boolean pendingQuickActions;
+    private boolean pendingMacQuickKeyboard;
+
+    boolean tapWatchButton(boolean crown) {
+        return watchCase != null && watchCase.tapButton(crown);
+    }
+
+    void toggleMacQuickKeyboard() {
+        if (macControls == null) return;
+        if (hasWindowFocus()) macControls.setKeyboardOpen(!macControls.isKeyboardOpen());
+        else pendingMacQuickKeyboard = true; // the dialog has just dismissed; wait for the IME's window
+    }
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
@@ -397,6 +412,7 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (panel == null) return super.dispatchKeyEvent(e);
         if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
             return true;
@@ -681,6 +697,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (panel == null) return;
         resumed = true;
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
@@ -707,6 +724,7 @@ public final class MainActivity extends Activity {
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         if (mic != null) mic.focus(false);
         pendingQuickActions = false;
+        pendingMacQuickKeyboard = false;
         if (quickActions != null) quickActions.setActive(false);
         super.onPause();
     }
@@ -745,6 +763,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (panel == null) return;
         View decor = getWindow().peekDecorView();
         if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
@@ -754,6 +773,10 @@ public final class MainActivity extends Activity {
             if (pendingQuickActions) {
                 pendingQuickActions = false;
                 quickActions.show();
+            }
+            if (pendingMacQuickKeyboard) {
+                pendingMacQuickKeyboard = false;
+                toggleMacQuickKeyboard();
             }
             applyImmersiveMode();
         } else {
@@ -766,9 +789,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (panel == null) return;
         if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
         if (orientationLock != null) orientationLock.start();
-        if (panel != null && !mac && !watch) panel.syncRotation();
+        if (!mac && !watch) panel.syncRotation();
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
         // Seed the phone's ringer position before starting the boot thread so
@@ -782,6 +806,13 @@ public final class MainActivity extends Activity {
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
             Kernel.State state = Kernel.boot(app);
+            if (state == Kernel.State.POWERED_OFF) {
+                // This activity came back while a confirmed shutdown was running.
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && Kernel.phoneOff(this)) recreate();
+                });
+                return;
+            }
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {
                 runOnUiThread(() -> {
@@ -1012,6 +1043,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (mic != null) { mic.focus(false); mic = null; }
+        if (panel == null) {
+            super.onStop();
+            return;
+        }
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
         if (macControls != null) macControls.releaseAllKeys();

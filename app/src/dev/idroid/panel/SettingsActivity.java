@@ -44,7 +44,23 @@ import java.io.InputStream;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, DEVICES, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+
+    private static final String SHOW_DEVICES = "dev.idroid.panel.SHOW_DEVICES";
+
+    static void open(Activity from, boolean devices) {
+        Intent intent = new Intent(from, SettingsActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (devices) intent.setAction(SHOW_DEVICES);
+        from.startActivity(intent);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        go(SHOW_DEVICES.equals(intent.getAction()) ? Page.DEVICES : Page.MAIN);
+    }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -191,6 +207,8 @@ public final class SettingsActivity extends Activity {
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             textAsset = saved.getString("text");
             showDesktopSetup = saved.getBoolean("desktop_setup", false);
+        } else if (SHOW_DEVICES.equals(getIntent().getAction())) {
+            page = Page.DEVICES;
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
         render();
@@ -235,6 +253,10 @@ public final class SettingsActivity extends Activity {
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
         switch (page) {
             case MAIN: main(); break;
+            case DEVICES:
+                title.setText(R.string.nav_switch);
+                deviceRows(group(null));
+                break;
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
@@ -243,6 +265,14 @@ public final class SettingsActivity extends Activity {
     }
 
     // ---- the pages ----
+
+    private void deviceRows(LinearLayout group) {
+        for (Device d : Device.listed()) {
+            boolean now = d == Device.current(this);
+            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            row(group, d.name, detail, v -> { if (!now) switchTo(d); });
+        }
+    }
 
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
@@ -284,11 +314,7 @@ public final class SettingsActivity extends Activity {
         ui.footer(g, getString(R.string.settings_beta_note));
         g = group(getString(R.string.settings_device));
         Device current = Device.current(this);
-        for (Device d : Device.listed()) {
-            boolean now = d == current;
-            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
-            row(g, d.name, detail, v -> { if (!now) switchTo(d); });
-        }
+        deviceRows(g);
         if (current == Device.MAC) {
             LinearLayout desktop = group(null);
             desktopDetail = row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
@@ -415,10 +441,11 @@ public final class SettingsActivity extends Activity {
                     R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
-        if (Device.current(this) == Device.PHONE) {
-            // The features of the running iOS, apart from how it is shown.
+        {
+            // The action menu follows the running guest; iPhone-only features stay separate.
             LinearLayout guest = group(null);
-            row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
+            row(guest, getString(R.string.nav_title),
+                    getString(current == Device.PHONE ? R.string.nav_detail : R.string.nav_detail_system), v -> {
                 startActivity(new android.content.Intent(this, MainActivity.class)
                         .setAction(GuestQuickActions.ACTION)
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
@@ -426,22 +453,25 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
+            ui.switchRow(guest, getString(R.string.nav_button), getString(current == Device.PHONE
+                            ? R.string.nav_button_detail : R.string.nav_button_detail_system),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
-            ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
-                    prefs.getBoolean(CameraLink.ENABLED, true),
-                    (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
-            row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
-            boolean optedIn = MicLink.optedIn(this);
-            micEnabled = MicLink.enabled(this);
-            ui.switchRow(guest, getString(R.string.mic_input),
-                    getString(!optedIn ? R.string.mic_disabled :
-                            micEnabled ? R.string.mic_enabled : R.string.mic_revoked), optedIn,
-                    (button, checked) -> {
-                        MicLink.toggle(this, checked);
-                        button.post(this::render);
-                    });
+            if (current == Device.PHONE) {
+                ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
+                        prefs.getBoolean(CameraLink.ENABLED, true),
+                        (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
+                row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+                boolean optedIn = MicLink.optedIn(this);
+                micEnabled = MicLink.enabled(this);
+                ui.switchRow(guest, getString(R.string.mic_input),
+                        getString(!optedIn ? R.string.mic_disabled :
+                                micEnabled ? R.string.mic_enabled : R.string.mic_revoked), optedIn,
+                        (button, checked) -> {
+                            MicLink.toggle(this, checked);
+                            button.post(this::render);
+                        });
+            }
         }
         g = group(null);
         ui.switchRow(g, getString(R.string.settings_performance),

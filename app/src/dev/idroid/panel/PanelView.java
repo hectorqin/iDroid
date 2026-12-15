@@ -1016,6 +1016,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return all;
     }
 
+    int padZoomLabel() {
+        // The quick action names the mode it will switch to, not the current mode.
+        return zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel;
+    }
+
+    void togglePadZoom() {
+        if (zoomButton == null) return;
+        zoomTakes = !zoomTakes;
+        zoomButton.setContentDescription(getContext().getString(padZoomLabel()));
+        zoomButton.invalidate();
+    }
+
     private final class ZoomButton extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -1023,11 +1035,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             super(context);
             setVisibility(INVISIBLE);
             setContentDescription(context.getString(R.string.pad_zoom_guest));
-            setOnClickListener(v -> {
-                zoomTakes = !zoomTakes;
-                setContentDescription(context.getString(zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
-                invalidate();
-            });
+            setOnClickListener(v -> togglePadZoom());
         }
 
         @Override
@@ -1751,6 +1759,70 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // Use a pointer outside Android's ID range so cancelTouches() also releases this swipe.
     private int switcherPointer = 32;
+    private int centerFinger = -1;
+    private int centerPointer;
+
+    /**
+     * Use iOS's normal top-edge swipe instead of asking the private accessibility
+     * server to present a center. iOS still decides whether that gesture is allowed.
+     */
+    boolean openCenter(boolean controlCenter) {
+        if (!showsIos() || !orientationSettled()) return false;
+        for (int pointer : pointerOfFinger) if (pointer != -1) return false;
+        endFling();
+        final int id = ++switcherPointer;
+        final int f = fingerOf(id, true);
+        if (f < 0) return false;
+        final int q;
+        synchronized (lock) {
+            q = quarterTurns;
+        }
+        centerFinger = f;
+        centerPointer = id;
+        final float x = controlCenter ? 0.92f : 0.43f;
+        sendCenterTouch(f, PanelLink.DOWN, q, x, 0f);
+        final int steps = 18;
+        for (int i = 1; i <= steps; i++) {
+            final int step = i;
+            postDelayed(() -> {
+                if (pointerOfFinger[f] != id) return;
+                final int currentRotation;
+                synchronized (lock) {
+                    currentRotation = quarterTurns;
+                }
+                if (!showsIos() || currentRotation != q) {
+                    cancelCenter();
+                    return;
+                }
+                float y = 0.61f * step / steps;
+                sendCenterTouch(f, PanelLink.MOVE, q, x, y);
+                if (step == steps) {
+                    sendCenterTouch(f, PanelLink.UP, q, x, y);
+                    pointerOfFinger[f] = -1;
+                    centerFinger = -1;
+                }
+            }, i * 16L);
+        }
+        return true;
+    }
+
+    private void sendCenterTouch(int f, int phase, int q, float x, float y) {
+        switch (q & 3) {
+            case 1:  fingerX[f] = 1f - y; fingerY[f] = x;      break;
+            case 2:  fingerX[f] = 1f - x; fingerY[f] = 1f - y; break;
+            case 3:  fingerX[f] = y;      fingerY[f] = 1f - x; break;
+            default: fingerX[f] = x;      fingerY[f] = y;      break;
+        }
+        link.touch(System.nanoTime(), f, phase, fingerX[f], fingerY[f], false);
+    }
+
+    private void cancelCenter() {
+        final int f = centerFinger;
+        centerFinger = -1;
+        if (f < 0 || pointerOfFinger[f] != centerPointer) return;
+        pointerOfFinger[f] = -1;
+        link.touch(System.nanoTime(), f, PanelLink.CANCEL, fingerX[f], fingerY[f], false);
+    }
 
     void appSwitcher() {
         if (!showsIos()) return;
@@ -2067,6 +2139,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean touch(MotionEvent e) {
         if (link == null) return false;
         int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) cancelCenter();
         synchronized (lock) {
             if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
