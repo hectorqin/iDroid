@@ -66,7 +66,7 @@ final class AudioLink {
     synchronized boolean preferOutput(AudioDeviceInfo output) {
         if (output == preferredOutput || (output != null && preferredOutput != null
                 && output.getId() == preferredOutput.getId())) return running;
-        if (!running || (routingTrack != null && !setTrackOutput(routingTrack, output))) return false;
+        if (!running || (output != null && !output.isSink())) return false;
         preferredOutput = output;
         reprimeForOutput = routingTrack != null;
         return true;
@@ -84,6 +84,35 @@ final class AudioLink {
         } catch (IllegalStateException | IllegalArgumentException | SecurityException ignored) {
             return false;
         }
+    }
+
+    private synchronized AudioTrack openTrack(int rate, int mask, int bufferBytes) {
+        // An OEM can pin a low-latency track to the system route. For an explicit
+        // device prefer a normal media track, still scoped to iDroid alone.
+        AudioTrack track = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(rate).setChannelMask(mask)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(preferredOutput == null
+                        ? AudioTrack.PERFORMANCE_MODE_LOW_LATENCY : AudioTrack.PERFORMANCE_MODE_NONE)
+                .build();
+        routingTrack = track;
+        if (preferredOutput != null && !setTrackOutput(track, preferredOutput))
+            preferredOutput = null;  // a removed device must not prevent playback
+        reprimeForOutput = false;
+        return track;
+    }
+
+    private static int startThreshold(AudioTrack track, int rate, int bufferFrames) {
+        int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufferFrames / 2));
+        // A short alert may never fill the whole track, the default streaming threshold.
+        if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
+        return target;
     }
 
     /**
@@ -144,27 +173,9 @@ final class AudioLink {
                 if (minBytes <= 0) throw new IOException("AudioTrack.getMinBufferSize: " + minBytes);
                 int bufBytes = Math.max(minBytes, rate * BUFFER_MS / 1000 * frame);
                 bufBytes += (frame - bufBytes % frame) % frame;
-                track = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                        .setAudioFormat(new AudioFormat.Builder()
-                                .setSampleRate(rate).setChannelMask(mask)
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                        .setBufferSizeInBytes(bufBytes)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                        .build();
-                synchronized (this) {
-                    routingTrack = track;
-                    if (preferredOutput != null && !setTrackOutput(track, preferredOutput))
-                        preferredOutput = null;  // a removed device must not prevent playback
-                }
+                track = openTrack(rate, mask, bufBytes);
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
-                int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
-                // Start as soon as the cushion is queued. A short alert may never fill the
-                // whole track, which is the default start threshold on streaming tracks.
-                if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
+                int target = startThreshold(track, rate, bufFrames);
                 int maxLagBytes = Math.max(bufBytes, rate * MAX_LAG_MS / 1000 * frame);
                 int keepBytes = (target + rate * 15 / 1000) * frame;
                 byte[] buf = new byte[Math.max(frame, rate / 100 * frame)];  // up to 10 ms per read
@@ -180,23 +191,6 @@ final class AudioLink {
                 long drainDeadline = 0;
                 int halLatencyMs = DEFAULT_HAL_MS;
                 while (running) {
-                    // Some devices only apply a successful output preference on the
-                    // next play() transition. Re-prime the host track without pausing
-                    // Safari or reconnecting its live PCM socket.
-                    if (reprimeForOutput && takeOutputReprime() && trackActive) {
-                        track.pause();
-                        track.flush();
-                        track.stop();
-                        if (rateAdjustable && playing != rate) {
-                            track.setPlaybackRate(rate);
-                            playing = rate;
-                        }
-                        latencyMs = 0;
-                        halLatencyMs = DEFAULT_HAL_MS;
-                        trackActive = false;
-                        drainDeadline = 0;
-                        s.setSoTimeout(0);
-                    }
                     if (trackActive && carry == 0) {
                         int avail = in.available();
                         int head = track.getPlaybackHeadPosition();
@@ -222,6 +216,25 @@ final class AudioLink {
                         n = in.read(buf, carry, buf.length - carry);
                     } catch (SocketTimeoutException e) {
                         n = 0;
+                    }
+                    // A fresh host track can negotiate a new route. Keep the guest
+                    // playback and PCM connection alive across this brief transition.
+                    if (n >= 0 && reprimeForOutput && takeOutputReprime()) {
+                        synchronized (this) { routingTrack = null; }
+                        track.release();
+                        track = null;
+                        track = openTrack(rate, mask, bufBytes);
+                        bufFrames = Math.max(1, track.getBufferSizeInFrames());
+                        target = startThreshold(track, rate, bufFrames);
+                        keepBytes = (target + rate * 15 / 1000) * frame;
+                        cushion = new byte[target * frame];
+                        playing = rate;
+                        rateAdjustable = true;
+                        latencyMs = 0;
+                        halLatencyMs = DEFAULT_HAL_MS;
+                        trackActive = false;
+                        drainDeadline = 0;
+                        s.setSoTimeout(0);
                     }
                     // A clean speaker close can follow the final PCM write immediately.
                     // Drain on EOF too, before release discards the queued frames.

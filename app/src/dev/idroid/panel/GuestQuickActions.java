@@ -326,6 +326,8 @@ final class GuestQuickActions {
                 // track actually uses, not the radio button the user just selected.
                 status.postDelayed(updateStatus, 300);
                 status.postDelayed(updateStatus, 900);
+                status.postDelayed(updateStatus, 1800);
+                status.postDelayed(updateStatus, 3200);
             }
         });
         box.addView(choices, MATCH_PARENT, WRAP_CONTENT);
