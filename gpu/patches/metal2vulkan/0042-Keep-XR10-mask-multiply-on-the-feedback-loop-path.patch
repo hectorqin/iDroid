@@ -12,11 +12,11 @@ Signed-off-by: hector <14220132+hectorqin@users.noreply.github.com>
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
  .../lower/stage_io/extended_unorm_color.rs    | 10 ++-
  .../metal2vulkan/src/pipeline/color_writes.rs |  5 +-
- .../src/pipeline/extended_blend.rs            | 33 ++++++---
- .../src/pipeline/extended_blend/tests.rs      | 21 ++++--
+ .../src/pipeline/extended_blend.rs            | 33 ++++---
+ .../src/pipeline/extended_blend/tests.rs      | 21 +++--
  .../src/pipeline/link/graphics.rs             |  7 +-
- .../tests/engine_extended_range/targets.rs    | 73 ++++++++++++++++---
- 7 files changed, 117 insertions(+), 34 deletions(-)
+ .../tests/engine_extended_range/targets.rs    | 88 ++++++++++++++++---
+ 7 files changed, 132 insertions(+), 34 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
 index 84efabab015daad814a5a80cf20a427c2b61b9dd..0ae222b522a99749fb37abd945470c7daca1e69e 100644
@@ -234,7 +234,7 @@ index 054c1ddb27a269a92d4a4fb44898f0b688ccc798..77cbd5e449f0c027b873038075eddfa2
                              false => None,
                          };
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 8bf234e21a65feafd940ff30b50c0ef43183b76b..17eff268c5088aa683a906e5cb5689218edb973e 100644
+index 8bf234e21a65feafd940ff30b50c0ef43183b76b..f4169a61fbe1ddcfc311c76f83a2366a094c5406 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -926,8 +926,8 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
@@ -248,7 +248,7 @@ index 8bf234e21a65feafd940ff30b50c0ef43183b76b..17eff268c5088aa683a906e5cb568921
  #[test]
  fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
      use crate::device::requirements::VkFeature;
-@@ -1081,17 +1081,66 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1081,17 +1081,81 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
                  .unwrap_or_else(|e| panic!("ordered {name} L3: {e}"));
          }
  
@@ -269,10 +269,9 @@ index 8bf234e21a65feafd940ff30b50c0ef43183b76b..17eff268c5088aa683a906e5cb568921
 +            let f = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
 +                .expect("feedback loop multiply");
 +            assert!(f.interface.in_place_colors.is_empty());
-+            assert!(
-+                f.precision
-+                    .contains(&PrecisionNote::ExtendedRangeBlendWindow)
-+            );
++            assert!(f
++                .precision
++                .contains(&PrecisionNote::ExtendedRangeBlendWindow));
 +            let l = link(&[&v_ordered, &f], &render(&r), &ordered).expect("feedback loop link");
 +            let states = &l.graphics.as_ref().unwrap().color_attachments;
 +            let rgb = states[0].unwrap().blend.unwrap();
@@ -303,16 +302,32 @@ index 8bf234e21a65feafd940ff30b50c0ef43183b76b..17eff268c5088aa683a906e5cb568921
 +            let ff = compile_with(&bc, "rt6_fill_rgba16float", tile, &tile_inputs)
 +                .expect("tile-image fragment");
 +            assert_eq!(ff.interface.in_place_colors, [0u32]);
-+            assert!(
-+                ff.requirements
-+                    .features
-+                    .contains(&VkFeature::ShaderTileImageColorReadAccess)
++            assert!(ff
++                .requirements
++                .features
++                .contains(&VkFeature::ShaderTileImageColorReadAccess));
++            assert!(!ff
++                .interface
++                .descriptors
++                .iter()
++                .any(|desc| matches!(desc.slot.kind, ResourceKind::InputAttachment(_))));
++            let linked = link(&[&fv, &ff], &render(&r), tile).expect("tile-image link");
++            let states = &linked
++                .graphics
++                .as_ref()
++                .expect("graphics")
++                .color_attachments;
++            assert!(states[0].expect("color plane").blend.is_none());
++            let alpha = states[3]
++                .expect("alpha plane")
++                .blend
++                .expect("alpha plane blend");
++            assert_eq!(
++                (alpha.src_color, alpha.dst_color, alpha.color_op),
++                want_plane_blend
 +            );
-+            let e = link(&[&fv, &ff], &render(&r), tile).expect_err(
-+                "an unsupported tile-image blend must not receive fixed-function multiply",
-+            );
-+            assert!(matches!(&e, Error::Unsupported(u)
-+                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))));
++            let words = relocate(&ff, &linked.table).expect("relocate tile-image fragment");
++            check_words_valid(&words, &ff.requirements, tile).expect("tile-image multiply L3");
 +        } else {
 +            let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
 +                .expect_err("without input_attachments must refuse other modes");
