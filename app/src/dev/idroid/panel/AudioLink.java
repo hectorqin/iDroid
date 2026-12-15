@@ -53,6 +53,7 @@ final class AudioLink {
     // Guard the reference and every UI access through it against release().
     private AudioTrack routingTrack;
     private AudioDeviceInfo preferredOutput;
+    private volatile boolean reprimeForOutput;
 
     synchronized AudioDeviceInfo preferredOutput() {
         return preferredOutput;
@@ -63,9 +64,18 @@ final class AudioLink {
     }
 
     synchronized boolean preferOutput(AudioDeviceInfo output) {
+        if (output == preferredOutput || (output != null && preferredOutput != null
+                && output.getId() == preferredOutput.getId())) return running;
         if (!running || (routingTrack != null && !setTrackOutput(routingTrack, output))) return false;
         preferredOutput = output;
+        reprimeForOutput = routingTrack != null;
         return true;
+    }
+
+    private synchronized boolean takeOutputReprime() {
+        boolean requested = reprimeForOutput;
+        reprimeForOutput = false;
+        return requested;
     }
 
     private static boolean setTrackOutput(AudioTrack track, AudioDeviceInfo output) {
@@ -170,6 +180,23 @@ final class AudioLink {
                 long drainDeadline = 0;
                 int halLatencyMs = DEFAULT_HAL_MS;
                 while (running) {
+                    // Some devices only apply a successful output preference on the
+                    // next play() transition. Re-prime the host track without pausing
+                    // Safari or reconnecting its live PCM socket.
+                    if (reprimeForOutput && takeOutputReprime() && trackActive) {
+                        track.pause();
+                        track.flush();
+                        track.stop();
+                        if (rateAdjustable && playing != rate) {
+                            track.setPlaybackRate(rate);
+                            playing = rate;
+                        }
+                        latencyMs = 0;
+                        halLatencyMs = DEFAULT_HAL_MS;
+                        trackActive = false;
+                        drainDeadline = 0;
+                        s.setSoTimeout(0);
+                    }
                     if (trackActive && carry == 0) {
                         int avail = in.available();
                         int head = track.getPlaybackHeadPosition();
@@ -323,6 +350,7 @@ final class AudioLink {
                 synchronized (this) {
                     socket = null;
                     routingTrack = null;
+                    reprimeForOutput = false;
                 }
                 if (track != null) track.release();
             }
