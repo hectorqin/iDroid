@@ -4,6 +4,8 @@ package dev.idroid.panel;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.DisplayCutout;
 import android.view.MotionEvent;
@@ -20,6 +22,7 @@ final class QuickButton extends FrameLayout {
     private static final String RIGHT = "quick-actions-right", HEIGHT = "quick-actions-height";
     private final SharedPreferences prefs;
     private final ImageButton button;
+    private final Matrix iconMatrix = new Matrix();
     private final int margin, slop;
     private boolean right, tracking, dragging;
     private float height, downX, downY;
@@ -37,7 +40,7 @@ final class QuickButton extends FrameLayout {
         button.setBackgroundColor(Color.TRANSPARENT);
         button.setPadding(0, 0, 0, 0);
         button.setImageResource(R.drawable.quick_button);
-        button.setScaleType(ImageButton.ScaleType.CENTER);
+        button.setScaleType(ImageButton.ScaleType.MATRIX);
         button.setContentDescription(context.getString(R.string.nav_title));
         button.setOnClickListener(v -> show.run());
         if (home != null) button.setOnLongClickListener(v -> { home.run(); return true; });
@@ -65,11 +68,9 @@ final class QuickButton extends FrameLayout {
             r = Math.max(r, cut.getSafeInsetRight());
             b = Math.max(b, cut.getSafeInsetBottom());
         }
-        if (Build.VERSION.SDK_INT >= 29) {
-            l = Math.max(l, insets.getSystemGestureInsets().left);
-            r = Math.max(r, insets.getSystemGestureInsets().right);
-        }
-        setPadding(l + margin, t + margin, r + margin, b + margin);
+        // Keep clear of cutouts and side navigation bars, but don't add another
+        // gutter on top of the safe edge. Android still owns its back gesture.
+        setPadding(l, t + margin, r, b + margin);
         return insets;
     }
 
@@ -80,6 +81,15 @@ final class QuickButton extends FrameLayout {
         int left = getPaddingLeft() + (dragging ? Math.min(x, travelX()) : right ? travelX() : 0);
         int top = getPaddingTop() + (dragging ? Math.min(y, travelY()) : Math.round(height * travelY()));
         button.layout(left, top, left + button.getMeasuredWidth(), top + button.getMeasuredHeight());
+        // The icon is smaller than the 48 dp touch target. Align the icon to the
+        // docked edge as well; keep the target full-sized and center it when dragging.
+        Drawable icon = button.getDrawable();
+        if (icon != null) {
+            float spareX = Math.max(0, button.getMeasuredWidth() - icon.getIntrinsicWidth());
+            float spareY = Math.max(0, button.getMeasuredHeight() - icon.getIntrinsicHeight());
+            iconMatrix.setTranslate(dragging ? spareX / 2f : right ? spareX : 0f, spareY / 2f);
+            button.setImageMatrix(iconMatrix);
+        }
     }
 
     @Override public void onVisibilityAggregated(boolean visible) {
