@@ -1,13 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: hector <14220132+hectorqin@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 17:47:07 -0800
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:08:43 +0800
 Subject: [PATCH] Keep XR10 mask multiply on the feedback-loop path
 
-Preserve the existing ordered shader blend and unordered mask encoding. Permit the fixed-function mask on the feedback variant of a profile with both features; an in-place fragment output must not be multiplied again.
+A profile can support ordered reads and feedback loops while the active
+variant supplies no input attachments. Reuse the existing fixed-function
+DestinationColor/Zero mask there. Keep ordered and unordered in-place
+blending, tile-image reads and the separate alpha plane unchanged.
+
+Advance shader-cache semantics for this newly accepted pipeline.
 
 Upstream-Status: Pending
 Assisted-by: OpenAI dot
-Signed-off-by: hector <14220132+hectorqin@users.noreply.github.com>
+Signed-off-by: hectorqin <14220132+hectorqin@users.noreply.github.com>
 ---
  crates/metal2vulkan/src/cache/mod.rs          |  2 +-
  .../lower/stage_io/extended_unorm_color.rs    | 10 ++-
@@ -19,23 +24,23 @@ Signed-off-by: hector <14220132+hectorqin@users.noreply.github.com>
  7 files changed, 135 insertions(+), 33 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 2be8a45567a5e1412612382b55e3b5dfc2c287e2..999426336732984e08777c2155c7669f9f70597c 100644
+index 68fdad10e3ddd922b8e62fe6010cdb214bedb170..9214f6035f8befc953af92bc88f5bfe8af3da26a 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2470;
-+pub const SEMANTICS_VERSION: u32 = 2471;
+-pub const SEMANTICS_VERSION: u32 = 2477;
++pub const SEMANTICS_VERSION: u32 = 2478;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index 2e9e5860dfcad34342f284fcfd18fe8624defb43..0bd5e0c7be5922aec8080128fd1c663b0c834725 100644
+index 58db8b844588aaf63437677ce52310d97188b768..35936ca5bc893d549991991b9ebd443cbe46d42d 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-@@ -98,7 +98,15 @@ pub(super) fn plan(
+@@ -100,7 +100,15 @@ pub(super) fn plan(
          return Err(Unsupported::not_implemented(Feature::Format).into());
      }
      if let Some(b) = e.blend {
@@ -53,10 +58,10 @@ index 2e9e5860dfcad34342f284fcfd18fe8624defb43..0bd5e0c7be5922aec8080128fd1c663b
          } else if shader_blend_supported(e.pixel_format, &b) {
              plan_shader_blend(cx, color, e, &b)?;
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
-index daf37034c0eb0691955e1b86ede8c95ac984b698..d6decd854268b4973edf06aefe08e274218f3f02 100644
+index 7df8faaa6a70c6e68c04f4198e0c3025f154d130..f22719f5ccfe80bee909caf4964b062f4a1eb9d5 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes.rs
 +++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
-@@ -705,8 +705,9 @@ pub(crate) fn rotated_factors(
+@@ -788,8 +788,9 @@ pub(crate) fn rotated_factors(
                  }
                  let first_alpha =
                      crate::pipeline::extended_blend::bgr10_uses_first_alpha(i as u32, colors, p);
@@ -69,10 +74,10 @@ index daf37034c0eb0691955e1b86ede8c95ac984b698..d6decd854268b4973edf06aefe08e274
              }
              if !metal::format::rotated_channels(c.pixel_format) {
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 9da9076003a6f885c002d14101125739e7b50488..8782d731deaa18546182b3cc1265dcdc14fe9ab0 100644
+index 7832f6b75beac7e1a77b30f83b9bada89d8b3745..f2434f74345aae0eda7feccb9d5c52b2da0f67ae 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-@@ -306,8 +306,13 @@ fn reads(
+@@ -308,8 +308,13 @@ fn reads(
  
  /// Whether link uses fixed-function blending on this profile. An ordered read can
  /// multiply a two-plane destination without clipping an extended-range mask.
@@ -87,8 +92,8 @@ index 9da9076003a6f885c002d14101125739e7b50488..8782d731deaa18546182b3cc1265dcdc
 +    fixed_plane_multiply(pf, b, p, feedback_without_ordered_reads) || reads(pf, b, false).is_some()
  }
  
- /// For a mask `s` in `[0, 1]` and a normalized destination code `d` the product encodes as
-@@ -320,14 +325,19 @@ pub(crate) fn plane_multiply(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+ /// Whether Metal's blend `b` at an attachment of `pf` is the two-plane multiply:
+@@ -325,14 +330,19 @@ pub(crate) fn plane_multiply(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
          && b.destination_rgb == BlendFactor::Zero
  }
  
@@ -115,7 +120,7 @@ index 9da9076003a6f885c002d14101125739e7b50488..8782d731deaa18546182b3cc1265dcdc
  }
  
  /// Whether `f` is a blend factor shader-emulated extended-range blending evaluates in the
-@@ -495,7 +505,7 @@ pub(crate) fn extended_blend(
+@@ -500,7 +510,7 @@ pub(crate) fn extended_blend(
      a: &ColorAttachmentDescriptor,
      p: &DeviceProfile,
  ) -> Result<Option<ExtendedBlend>, Error> {
@@ -124,7 +129,7 @@ index 9da9076003a6f885c002d14101125739e7b50488..8782d731deaa18546182b3cc1265dcdc
  }
  
  /// [`extended_blend`] where `first_alpha` lets `BGR10_XR` read source-alpha destination factors
-@@ -505,6 +515,7 @@ pub(crate) fn extended_blend_for(
+@@ -510,6 +520,7 @@ pub(crate) fn extended_blend_for(
      a: &ColorAttachmentDescriptor,
      first_alpha: bool,
      p: &DeviceProfile,
@@ -132,7 +137,7 @@ index 9da9076003a6f885c002d14101125739e7b50488..8782d731deaa18546182b3cc1265dcdc
  ) -> Result<Option<ExtendedBlend>, Error> {
      use vk::BlendFactor as V;
      // Metal 4's placeholders resolve to their slot's own default first.
-@@ -523,7 +534,7 @@ pub(crate) fn extended_blend_for(
+@@ -528,7 +539,7 @@ pub(crate) fn extended_blend_for(
          return Err(refused());
      }
      let b = ExtendedUnormBlend::of(a);
@@ -237,10 +242,10 @@ index 890f4f97245968637ecfdf68d69dc68ca01a9803..f536d1983742214485c610e366db358d
                              false => None,
                          };
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 5b17314bd9d4e5179a81e0a988108ce33780a0ad..efeb1c17e494c85b7ff02c534449342df128126b 100644
+index 85035e4d6641593d79547552c620a37005e751f6..cac025521ec7f4fd7f61055d4c9b1b862b50b3c9 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-@@ -928,7 +928,8 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
+@@ -1163,7 +1163,8 @@ fn two_plane_multiplies_keep_their_spare_lane_and_the_alpha_equation() {
  /// Refused: no input attachments (dynamic rendering / feedback-loop and `bare` paths), tile
  /// images without coherent color reads
  /// ([`tile_image_source_in_reads_both_planes_without_subpass_descriptors`] has them), arrayed
@@ -250,7 +255,7 @@ index 5b17314bd9d4e5179a81e0a988108ce33780a0ad..efeb1c17e494c85b7ff02c534449342d
  #[test]
  fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
      use crate::device::requirements::VkFeature;
-@@ -1090,17 +1091,81 @@ fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
+@@ -1325,17 +1326,81 @@ fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
                  .unwrap_or_else(|e| panic!("ordered {name} L3: {e}"));
          }
  
