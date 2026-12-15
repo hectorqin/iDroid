@@ -12,11 +12,14 @@
 
 #include <atomic>
 #include <cstring>
+#include <ctime>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
+#include "kevent.h"
 #include "loader.h"
 #include "log.h"
 #include "path.h"
@@ -138,7 +141,10 @@ PersonaTable* personas() {
     // (every process runs in it here) and the system proxy persona launchd looks up.
     shm::Hold h(g_personas->lock);
     if (g_personas->n == 0) {
-      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501, "mobile");
+      // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
+      // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
+      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
+                   "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
@@ -158,6 +164,8 @@ PersonaTable* personas() {
 Sys fileport_makeport(int fd, uint64_t name_out) {
   if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
   if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+  // XNU rejects kqueues, including duplicates, before creating a fileport.
+  if (kevent::is_kqueue(fd)) return Sys::fail(d::EINVAL_);
   uint64_t key = fileport::keep(fd);
   if (!key) {
     int error = errno;
@@ -602,9 +610,20 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_grab_pgo_data:
       *out = Sys::fail(d::ENOTSUP_);
       return true;
-    case B_thread_selfusage:
-      *out = Sys::ok(0);
+    case B_thread_selfusage: {
+      // Calling thread's CPU time in Mach timebase ticks. Darwin's
+      // clock_gettime(CLOCK_THREAD_CPUTIME_ID) treats 0 as an error (-1), which
+      // trips WTF::CPUTime::forCurrentThread()'s RELEASE_ASSERT in WebKit.
+      struct timespec ts {};
+      uint64_t ticks = 0;
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        ticks = static_cast<uint64_t>(ts.tv_sec) * commpage::kFrequency +
+                static_cast<uint64_t>(ts.tv_nsec) * commpage::kTimebaseDenom /
+                    commpage::kTimebaseNumer;
+      }
+      *out = Sys::ok(ticks ? ticks : 1);
       return true;
+    }
     case B_thread_selfcounts:
       if (a[1] && a[2]) memset(gp<uint8_t>(a[1]), 0, a[2]);
       *out = Sys::ok();
