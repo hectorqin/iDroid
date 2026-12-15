@@ -342,9 +342,11 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				{"IOMFBDisplayExternal", vBool(false)},
 				{"IOMFBSupportsRotation", vBool(true)},
 				{"IOMFBNumLayers", vDict{
-					{"MaxNumLayers", vU32(1)},
-					{"FullFrameRequired", vBool(true)},
+					{"MaxNumLayers", vU32(2)},
+					{"FullFrameRequired", vBool(false)},
 				}},
+				{"IOMFBRGBMultiPlaneSupportKey", vBool(true)},
+				{"IOMFBRGBSupportsCursorOnSCLregionKey", vBool(true)},
 				{"IOFBTransform", vU32(0)},
 				{"IOMFBUUID", vStr(displayUUID)},
 				{"DisplayContainerID", vStr(displayUUID)},
@@ -1554,7 +1556,7 @@ func refreshMacDefaultWallpaper(root string) error {
 	return applyMacDefaultWallpaper(root)
 }
 
-// ensureMacFramebufferPrefs sets software cursor + 8-bit BGRA framebuffer keys without
+// ensureMacFramebufferPrefs sets hardware cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
 	for _, p := range []string{
@@ -1581,7 +1583,7 @@ func ensureMacFramebufferPrefs(root string) error {
 				dict = existing
 			}
 		}
-		dict["CAUseSWCursor"] = true
+		dict["CAUseSWCursor"] = false
 		dict["CAEnableDeepFramebuffer"] = false
 		dict["CADeviceUseCIF10"] = false
 		b, err := plist.Marshal(dict, plist.BinaryFormat)
@@ -1594,6 +1596,58 @@ func ensureMacFramebufferPrefs(root string) error {
 		_ = os.Chmod(dst, 0o644)
 	}
 	return nil
+}
+
+// ensureMacDisplayOverride writes a display override plist matching IOMobileFramebufferShim's
+// Apple display ID (0x0610 / 0xA045) so CoreDisplay exposes 2.0x HiDPI modes for desktop
+// and phone-aspect panel geometries instead of restricting scaling to 1.0x.
+func ensureMacDisplayOverride(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	resolutions := [][2]uint32{
+		// 16:9 desktop
+		{3840, 2160}, {2880, 1620}, {2560, 1440}, {1920, 1080}, {1440, 810}, {1280, 720},
+		// 16:10 laptop / tablet
+		{3840, 2400}, {2880, 1800}, {2560, 1600}, {1920, 1200}, {1680, 1050}, {1440, 900}, {1280, 800},
+		// 21:9 ultrawide
+		{3440, 1440}, {2560, 1080},
+		// Phone screens
+		{2560, 1200}, {2560, 1180}, {2560, 1152}, {2400, 1080}, {2340, 1080},
+	}
+	scales := make([][]byte, 0, len(resolutions))
+	for _, r := range resolutions {
+		var entry [8]byte
+		binary.BigEndian.PutUint32(entry[0:4], r[0])
+		binary.BigEndian.PutUint32(entry[4:8], r[1])
+		scales = append(scales, entry[:])
+	}
+
+	doc := map[string]any{
+		"DisplayVendorID":             uint64(0x0610),
+		"DisplayProductID":            uint64(0xA045),
+		"DisplayProductName":          "Color LCD",
+		"IOGFlags":                    uint64(4),
+		"target-default-ppmm":         float64(8.58),
+		"display-refresh-rate-policy": []byte{0, 0, 0, 0, 0, 0, 0, 1},
+		"scale-resolutions":           scales,
+	}
+	want, err := plist.Marshal(doc, plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+
+	dst := filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045")
+	if cur, err := os.ReadFile(dst); err == nil && bytes.Equal(cur, want) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(dst, want); err != nil {
+		return err
+	}
+	return os.Chmod(dst, 0o644)
 }
 
 // sealMacSystemFiles strips write bits from regular files on the sealed System volume
@@ -1929,6 +1983,9 @@ func prepareMacOSData(root string) error {
 	if err := ensureMacFramebufferPrefs(root); err != nil {
 		return err
 	}
+	if err := ensureMacDisplayOverride(root); err != nil {
+		return err
+	}
 	if err := applyMacDefaultWallpaper(root); err != nil {
 		return err
 	}
@@ -2023,6 +2080,9 @@ func repairMacOSData(root string) error {
 	_ = os.Chmod(setupDone, 0o644)
 
 	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+	if err := ensureMacDisplayOverride(root); err != nil {
 		return err
 	}
 	if err := applyMacDefaultWallpaper(root); err != nil {

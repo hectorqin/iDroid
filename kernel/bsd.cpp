@@ -6,6 +6,8 @@
 #include <linux/futex.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <string>
+#include <string_view>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -167,12 +169,31 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
   return path::resolve(gpth, follow, host_out, nullptr, b);
 }
 
-Sys open_camera(int flags, uint8_t stream) {
-  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
-    return Sys::fail(d::EACCES_);
+// The app container UUID changes on install. A bundle with the same name must
+// not suffice: compare the held exec image with the APK copy outside the guest.
+bool folder_provider() {
+  constexpr char suffix[] = "/Install.app/PlugIns/Folder.appex/Folder";
+  if (!std::string_view(g_exe_path).ends_with(suffix)) return false;
+  proc::ExecImage image;
+  if (!proc::image_of(proc::self_pid(), nullptr, 0, &image) || image.fd < 0) return false;
+  std::string path = std::string(path::root()) + "/../folder-provider/Folder";
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st;
+  bool match = !fstat(fd, &st) && st.st_size > 0 && static_cast<uint64_t>(st.st_size) == image.size;
+  char a[4096], b[4096];
+  for (off_t pos = 0; match && pos < st.st_size; pos += sizeof a) {
+    ssize_t n = std::min<off_t>(sizeof a, st.st_size - pos);
+    match = pread(fd, a, n, pos) == n && pread(image.fd, b, n, pos) == n && !memcmp(a, b, n);
+  }
+  close(fd);
+  return match;
+}
+
+Sys open_bridge(int flags, const char* name, uint8_t stream) {
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
-  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../camera.sock", path::root()) >=
+  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../%s", path::root(), name) >=
       static_cast<int>(sizeof(address.sun_path))) return Sys::fail(d::ENAMETOOLONG_);
   int fd = socket(AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
   if (fd < 0) return host(fd);
@@ -187,8 +208,8 @@ Sys open_camera(int flags, uint8_t stream) {
     close(fd);
     return Sys::fail(d::EACCES_);
   }
-  const ssize_t sent = send(fd, &stream, sizeof(stream), MSG_NOSIGNAL);
-  if (sent != sizeof(stream)) {
+  const ssize_t sent = stream ? send(fd, &stream, sizeof(stream), MSG_NOSIGNAL) : 0;
+  if (stream && sent != sizeof(stream)) {
     const int err = sent < 0 ? errno : EIO;
     close(fd);
     return Sys::fail(d::err(err));
@@ -199,6 +220,12 @@ Sys open_camera(int flags, uint8_t stream) {
     return Sys::fail(d::err(err));
   }
   return host(fd);
+}
+
+Sys open_camera(int flags, uint8_t stream) {
+  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
+    return Sys::fail(d::EACCES_);
+  return open_bridge(flags, "camera.sock", stream);
 }
 
 // The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
@@ -230,6 +257,29 @@ Sys open_haptic(int flags) {
   // The app leaves with the connection open, and a write to it then is EPIPE: the driver has
   // asked for that (signal(SIGPIPE, SIG_IGN)), but the guest's sigaction records nothing yet.
   signal(SIGPIPE, SIG_IGN);
+  return host(fd);
+}
+
+// Guest processes share the host UID. Keep both FIFOs outside the guest root and
+// restrict the device nodes to the iPhone audio service.
+Sys open_microphone(int dflags, bool demand) {
+  // Keep a reader on the demand pipe even when the panel loses focus. PCM is read-only.
+  const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
+  if (!identity::phone() || strcmp(g_exe_path, "/usr/libexec/audiomxd") ||
+      dflags != (mode | d::O_NONBLOCK_ | d::O_CLOEXEC_))
+    return Sys::fail(d::EACCES_);
+  char fifo[path::kMax];
+  if (snprintf(fifo, sizeof fifo, "%s/../%s", path::root(), demand ? "mic-demand.fifo" : "mic-pcm.fifo") >=
+      static_cast<int>(sizeof fifo))
+    return Sys::fail(d::ENAMETOOLONG_);
+  int fd = open(fifo, (demand ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return host(fd);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() ||
+      (st.st_mode & 07777) != 0600 || st.st_nlink != 1) {
+    close(fd);
+    return Sys::fail(d::EACCES_);
+  }
   return host(fd);
 }
 
@@ -317,10 +367,16 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     }
     return host(fd);
   }
+  if (!strcmp(host_path, "/dev/idroid-folder")) {
+    if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
+    return open_bridge(lflags, "folder.sock", 0);
+  }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
   if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
+  if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
+  if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins

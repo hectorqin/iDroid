@@ -63,6 +63,8 @@ public final class SetupActivity extends Activity {
     private String firmwareShape;
     /** A device chosen on the welcome step is being made the app's (Kernel.switchTo takes a moment). */
     private boolean switching;
+    /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
+    private ImmersiveMode immersive;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -111,6 +113,8 @@ public final class SetupActivity extends Activity {
         bar.addView(next);
         root.addView(bar);
         setContentView(root);
+        // 下载 / 初始化向导也隐藏状态栏与导航栏；root 自身的内边距会叠加刘海安全区。
+        immersive = ImmersiveMode.attach(this, root);
 
         if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
         else if (DownloadService.running() || getIntent().getBooleanExtra(FIRMWARE_STEP, false)) step = Step.FIRMWARE;
@@ -128,13 +132,23 @@ public final class SetupActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (immersive != null) immersive.apply();  // 从系统权限/设置页返回后重新隐藏系统栏
         render();  // what the user did elsewhere (Settings) shows on coming back
         main.post(tick);
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (immersive == null) return;
+        if (hasFocus) immersive.apply();
+        else immersive.cancel();
+    }
+
+    @Override
     protected void onPause() {
         main.removeCallbacks(tick);
+        if (immersive != null) immersive.cancel();
         super.onPause();
     }
 
@@ -472,6 +486,9 @@ public final class SetupActivity extends Activity {
             case ON: item(R.string.phantom_item, getString(R.string.phantom_on), RED); break;
         }
         if (p == Setup.Phantom.ON) {
+            // The monitor flag cannot distinguish a stock cap from one raised via device_config.
+            text(body, getString(R.string.phantom_adb_verify, getString(R.string.phantom_did_adb)), 15, WHITE);
+            code("adb shell \"dumpsys activity settings | grep max_phantom_processes\"");
             // Android 14 has a switch for it in Developer options (some 13s too); 12 only ADB.
             if (Build.VERSION.SDK_INT >= 33) {
                 if (!Setup.developerOptions(this)) {
@@ -638,7 +655,7 @@ public final class SetupActivity extends Activity {
      * so, and the download starts from nothing next time. Not while it runs: pause it first.
      */
     private void cancelDownload() {
-        new android.app.AlertDialog.Builder(this)
+        Dialogs.danger(Dialogs.builder(this)
                 .setTitle(getString(R.string.firmware_cancel))
                 .setMessage(getString(R.string.firmware_cancel_detail, Setup.bytes(FirmwareDownload.have(this))))
                 .setNegativeButton(android.R.string.cancel, null)
@@ -646,7 +663,7 @@ public final class SetupActivity extends Activity {
                     if (!DownloadService.running()) FirmwareDownload.delete(this);
                     render();
                 })
-                .show();
+                .show());
     }
 
     @Override

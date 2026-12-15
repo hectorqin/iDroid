@@ -239,6 +239,14 @@ including stops between swipes. The first presentation of a ready buffer counts 
 as does a refresh. A changing period or a lost window invalidates the run. This measures
 presentation cadence. Timing from finger down to lift also needs the input timestamps.
 
+Run `python3 gpu/perf/gaps.py build/gpu/latency.txt --min-ms 50` to count gaps at least
+50 ms long and locate the five longest. The offsets start at the first presentation.
+The final timestamp is the next frame's actual presentation in nanoseconds. Its
+ready-to-present time can start before the gap. It is unknown when several buffers
+share that refresh or the reported ready time follows presentation. Those frames still
+count towards cadence. A pause between gestures also produces a gap, so compare with
+the input or rendering trace before attributing one to the GPU.
+
 For a sustained 120 Hz check, keep the app in front, confirm the actual period in each
 snapshot (about 8.33 ms) and keep the same guest size and scale across builds. Record the
 temperature at both ends. Compare a drag between pages separately from a drag past the
@@ -354,14 +362,16 @@ the copy-form reference from about 73,662 differing pixels to zero.
   one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
   that also affects `VK_KHR_dynamic_rendering_local_read`.
 
-An uninterrupted colour pass with a stored output can omit the final write-back of
-cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
-pass object path, the first drawing subpass can record into a secondary command buffer.
-This lets the primary choose compatible stores after the draws. A barrier or copy that
-interrupts rendering forces the original stores before the next load. The initial zero
-clear, subpass ordering and load-to-read dependency stay in place. Late stores, queries,
-depth or stencil, additional planes, resolves, multisampling and layered rendering keep
-their stores. The dynamic rendering path is unchanged.
+An uninterrupted colour pass with a stored or resolved output can omit the final
+write-back of cleared `Memoryless` colours whose Metal store is `DontCare` or
+`MultisampleResolve` (keeping the resolve attachment's store). In the render pass object
+path, the first drawing subpass can record into a secondary command buffer. This lets
+the primary choose compatible stores after the draws. A barrier or copy that interrupts
+rendering forces the original stores before the next load. The initial zero clear,
+subpass ordering and load-to-read dependency stay in place. Late stores, queries, depth
+or stencil, additional planes, stand-in or copy-out resolves,
+`StoreAndMultisampleResolve` and layered rendering keep their stores. The dynamic
+rendering path is unchanged.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
