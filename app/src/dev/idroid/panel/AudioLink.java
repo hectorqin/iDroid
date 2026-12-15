@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
@@ -48,6 +49,32 @@ final class AudioLink {
     private volatile HostSocket socket;
     private Thread thread;
     private volatile int latencyMs;
+    // The UI can select an output while the audio thread opens or replaces its track.
+    // Guard the reference and every UI access through it against release().
+    private AudioTrack routingTrack;
+    private AudioDeviceInfo preferredOutput;
+
+    synchronized AudioDeviceInfo preferredOutput() {
+        return preferredOutput;
+    }
+
+    synchronized AudioDeviceInfo routedOutput() {
+        return routingTrack == null ? null : routingTrack.getRoutedDevice();
+    }
+
+    synchronized boolean preferOutput(AudioDeviceInfo output) {
+        if (!running || (routingTrack != null && !setTrackOutput(routingTrack, output))) return false;
+        preferredOutput = output;
+        return true;
+    }
+
+    private static boolean setTrackOutput(AudioTrack track, AudioDeviceInfo output) {
+        try {
+            return track.setPreferredDevice(output);
+        } catch (IllegalStateException | IllegalArgumentException | SecurityException ignored) {
+            return false;
+        }
+    }
 
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
@@ -118,6 +145,11 @@ final class AudioLink {
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                         .build();
+                synchronized (this) {
+                    routingTrack = track;
+                    if (preferredOutput != null && !setTrackOutput(track, preferredOutput))
+                        preferredOutput = null;  // a removed device must not prevent playback
+                }
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
                 int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
                 // Start as soon as the cushion is queued. A short alert may never fill the
@@ -290,6 +322,7 @@ final class AudioLink {
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
+                    routingTrack = null;
                 }
                 if (track != null) track.release();
             }

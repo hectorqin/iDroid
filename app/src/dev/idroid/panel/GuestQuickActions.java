@@ -8,6 +8,8 @@ import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.os.Build;
@@ -21,9 +23,13 @@ import android.widget.GridLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.util.ArrayList;
 
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -247,12 +253,111 @@ final class GuestQuickActions {
     }
 
     private void mediaOutput() {
-        try {
-            if (android.media.MediaRouter2.getInstance(activity).showSystemOutputSwitcher()) return;
-        } catch (SecurityException denied) {
-            // The system may restrict the picker.
+        AudioManager audio = activity.getSystemService(AudioManager.class);
+        AudioLink sound = activity.panelAudio();
+        if (audio == null || sound == null) {
+            unavailable();
+            return;
         }
-        unavailable();
+        // Some system UIs acknowledge MediaRouter2's request but never show their picker.
+        // These are local AudioTrack routes, not system-wide changes or guest AirPlay.
+        LinearLayout box = sheet(R.string.nav_output);
+        Sheet owner = dialog;
+        box.setPadding(dp(18), dp(18), dp(18), dp(14));
+        TextView heading = ui.label(box, activity.getText(R.string.nav_output), 19, ui.textPrimary);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        TextView status = ui.label(box, "", 14, ui.textSecondary);
+        status.setPadding(0, dp(6), 0, dp(8));
+        Runnable updateStatus = () -> {
+            if (dialog != owner || activity.panelAudio() != sound) return;
+            AudioDeviceInfo routed = sound.routedOutput();
+            status.setText(routed == null ? activity.getText(R.string.nav_output_detail)
+                    : activity.getString(R.string.nav_output_current, outputName(routed)));
+        };
+        updateStatus.run();
+
+        ArrayList<AudioDeviceInfo> outputs = new ArrayList<>();
+        outputs.add(null); // System default. This does not change any Android-wide setting.
+        for (AudioDeviceInfo output : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (selectableOutput(output.getType())) outputs.add(output);
+        }
+        RadioGroup choices = new RadioGroup(activity);
+        choices.setOrientation(RadioGroup.VERTICAL);
+        int checked = View.NO_ID;
+        AudioDeviceInfo preferred = sound.preferredOutput();
+        for (AudioDeviceInfo output : outputs) {
+            RadioButton row = new RadioButton(activity);
+            row.setId(View.generateViewId());
+            row.setText(output == null ? activity.getText(R.string.nav_output_default) : outputName(output));
+            row.setTextColor(ui.textPrimary);
+            row.setMinHeight(dp(48));
+            choices.addView(row, MATCH_PARENT, WRAP_CONTENT);
+            if (output == null || sameOutput(output, preferred)) checked = row.getId();
+        }
+        choices.check(checked);
+        choices.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            private int selected = choices.getCheckedRadioButtonId();
+            private boolean reverting;
+
+            @Override public void onCheckedChanged(RadioGroup group, int id) {
+                if (reverting || !active || dialog != owner || !owner.isShowing()) return;
+                RadioButton row = group.findViewById(id);
+                int index = group.indexOfChild(row);
+                if (index < 0 || index >= outputs.size()) return;
+                AudioDeviceInfo output = outputs.get(index);
+                AudioDeviceInfo attached = null;
+                if (output != null) {
+                    for (AudioDeviceInfo candidate : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                        if (sameOutput(output, candidate)) { attached = candidate; break; }
+                    }
+                }
+                if (activity.panelAudio() != sound || (output != null && attached == null)
+                        || !sound.preferOutput(attached)) {
+                    unavailable();
+                    reverting = true;
+                    group.check(selected);
+                    reverting = false;
+                    return;
+                }
+                selected = id;
+                updateStatus.run();
+                // Audio policy can apply the preference asynchronously. Report what the
+                // track actually uses, not the radio button the user just selected.
+                status.postDelayed(updateStatus, 300);
+                status.postDelayed(updateStatus, 900);
+            }
+        });
+        box.addView(choices, MATCH_PARENT, WRAP_CONTENT);
+        present();
+    }
+
+    private static boolean sameOutput(AudioDeviceInfo a, AudioDeviceInfo b) {
+        return a != null && b != null && a.getId() == b.getId() && a.getType() == b.getType();
+    }
+
+    private CharSequence outputName(AudioDeviceInfo output) {
+        return output.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                || output.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE
+                ? activity.getText(R.string.nav_output_speaker) : output.getProductName();
+    }
+
+    private static boolean selectableOutput(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER:
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+            case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+            case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+            case AudioDeviceInfo.TYPE_HDMI:
+            case AudioDeviceInfo.TYPE_HEARING_AID:
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:
+            case AudioDeviceInfo.TYPE_BLE_SPEAKER:
+                return true;
+            default:
+                return false;
+        }
     }
 
     private String network() {

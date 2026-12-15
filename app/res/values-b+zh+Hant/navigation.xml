@@ -38,4 +38,8 @@
     <string name="nav_watch_crown">按下數位錶冠</string>
     <string name="nav_watch_side">按下側邊按鈕</string>
     <string name="nav_output">Android 媒體輸出</string>
+    <string name="nav_output_default">跟隨 Android 系統</string>
+    <string name="nav_output_detail">只更改 iOS 聲音的偏好播放裝置。</string>
+    <string name="nav_output_current">正在透過 %1$s 播放</string>
+    <string name="nav_output_speaker">手機揚聲器</string>
 </resources>

@@ -38,4 +38,8 @@
     <string name="nav_watch_crown">Tekan Digital Crown</string>
     <string name="nav_watch_side">Tekan tombol samping</string>
     <string name="nav_output">Output media Android</string>
+    <string name="nav_output_default">Setelan bawaan sistem</string>
+    <string name="nav_output_detail">Hanya mengubah perangkat keluaran yang diutamakan untuk audio iOS.</string>
+    <string name="nav_output_current">Diputar melalui %1$s</string>
+    <string name="nav_output_speaker">Speaker ponsel</string>
 </resources>

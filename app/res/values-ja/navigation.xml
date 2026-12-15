@@ -38,4 +38,8 @@
     <string name="nav_watch_crown">Digital Crown を押す</string>
     <string name="nav_watch_side">サイドボタンを押す</string>
     <string name="nav_output">Android のメディア出力</string>
+    <string name="nav_output_default">システムの既定</string>
+    <string name="nav_output_detail">iOS の音声の優先出力先だけを変更します。</string>
+    <string name="nav_output_current">%1$s で再生中</string>
+    <string name="nav_output_speaker">スマートフォンのスピーカー</string>
 </resources>

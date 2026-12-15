@@ -31,6 +31,10 @@ public final class MainActivity extends Activity {
     private MicLink mic;
     private MotionLink motionLink;
     private AudioLink sound;
+
+    AudioLink panelAudio() {
+        return sound;  // only read by the foreground menu on the Android UI thread
+    }
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume

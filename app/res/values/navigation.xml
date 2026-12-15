@@ -38,4 +38,8 @@
     <string name="nav_watch_crown">Press Digital Crown</string>
     <string name="nav_watch_side">Press side button</string>
     <string name="nav_output">Android media output</string>
+    <string name="nav_output_default">System default</string>
+    <string name="nav_output_detail">This changes the preferred device for iOS audio only.</string>
+    <string name="nav_output_current">Playing through %1$s</string>
+    <string name="nav_output_speaker">Phone speaker</string>
 </resources>

@@ -39,4 +39,8 @@
     <string name="nav_watch_crown">Digital Crown 누르기</string>
     <string name="nav_watch_side">측면 버튼 누르기</string>
     <string name="nav_output">Android 미디어 출력</string>
+    <string name="nav_output_default">시스템 기본값</string>
+    <string name="nav_output_detail">iOS 오디오의 기본 출력 기기만 변경합니다.</string>
+    <string name="nav_output_current">%1$s에서 재생 중</string>
+    <string name="nav_output_speaker">휴대전화 스피커</string>
 </resources>
