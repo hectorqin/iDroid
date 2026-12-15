@@ -31,4 +31,7 @@
     <color name="quick_shutdown_tile">#FF432F39</color>
     <color name="quick_divider">#4AD9E4F4</color>
     <color name="quick_ripple">#40788799</color>
+    <!-- Dialog text and filled input fields. -->
+    <color name="dialog_message">#FFD1D1D6</color>
+    <color name="dialog_input_fill">#FF2C2C2E</color>
 </resources>
