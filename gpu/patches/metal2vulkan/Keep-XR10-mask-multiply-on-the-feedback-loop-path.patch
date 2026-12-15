@@ -14,28 +14,28 @@ Signed-off-by: hector <14220132+hectorqin@users.noreply.github.com>
  .../metal2vulkan/src/pipeline/color_writes.rs |  5 +-
  .../src/pipeline/extended_blend.rs            | 33 ++++---
  .../src/pipeline/extended_blend/tests.rs      | 21 +++--
- .../src/pipeline/link/graphics.rs             |  7 +-
- .../tests/engine_extended_range/targets.rs    | 88 ++++++++++++++++---
- 7 files changed, 132 insertions(+), 34 deletions(-)
+ .../src/pipeline/link/graphics.rs             | 10 ++-
+ .../tests/engine_extended_range/targets.rs    | 87 ++++++++++++++++---
+ 7 files changed, 135 insertions(+), 33 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 84efabab015daad814a5a80cf20a427c2b61b9dd..0ae222b522a99749fb37abd945470c7daca1e69e 100644
+index 2be8a45567a5e1412612382b55e3b5dfc2c287e2..999426336732984e08777c2155c7669f9f70597c 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2468;
-+pub const SEMANTICS_VERSION: u32 = 2469;
+-pub const SEMANTICS_VERSION: u32 = 2470;
++pub const SEMANTICS_VERSION: u32 = 2471;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index 3afaf2d99386b6af69a2ebb57973b84fbfc811f0..3b9b1fd177886d2d4b46c930c2db0b7d131ad7f8 100644
+index 2e9e5860dfcad34342f284fcfd18fe8624defb43..0bd5e0c7be5922aec8080128fd1c663b0c834725 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-@@ -99,7 +99,15 @@ pub(super) fn plan(
+@@ -98,7 +98,15 @@ pub(super) fn plan(
          return Err(Unsupported::not_implemented(Feature::Format).into());
      }
      if let Some(b) = e.blend {
@@ -69,7 +69,7 @@ index daf37034c0eb0691955e1b86ede8c95ac984b698..d6decd854268b4973edf06aefe08e274
              }
              if !metal::format::rotated_channels(c.pixel_format) {
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index fd35643ac41a88754e81e2c5901c6d61c5b5996a..927d261cbf35277bfc268289214fa9b417c687f9 100644
+index 9da9076003a6f885c002d14101125739e7b50488..8782d731deaa18546182b3cc1265dcdc14fe9ab0 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
 @@ -306,8 +306,13 @@ fn reads(
@@ -209,21 +209,24 @@ index 2904baf261fdfff517a3184b8fb00cdff0131785..e473fb5fdcae2637ee56623023c9540c
          .expect("a blend");
      assert_eq!(b.lanes, None);
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 054c1ddb27a269a92d4a4fb44898f0b688ccc798..77cbd5e449f0c027b873038075eddfa283eaf35d 100644
+index 890f4f97245968637ecfdf68d69dc68ca01a9803..f536d1983742214485c610e366db358d266c2a08 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -440,7 +440,9 @@ pub fn graphics_state(
-                                     // Lowering checked every required plane. An ordinary color
-                                     // fetch can also be in place, so preserve native blends.
-                                     return features.contains(&VkFeature::ShaderTileImageColorReadAccess)
--                                        && !crate::pipeline::extended_blend::covered(a.pixel_format, &b, p);
-+                                        && !crate::pipeline::extended_blend::covered(
-+                                            a.pixel_format, &b, p, false,
-+                                        );
-                                 }
-                                 if !features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess) {
-                                     return false;
-@@ -470,6 +472,9 @@ pub fn graphics_state(
+@@ -422,7 +422,12 @@ pub fn graphics_state(
+                                 let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
+                                 // As lowering chose: a covered blend stays Vulkan's, though
+                                 // the function may fetch the color in place itself.
+-                                if crate::pipeline::extended_blend::covered(a.pixel_format, &b, p)
++                                if crate::pipeline::extended_blend::covered(
++                                    a.pixel_format,
++                                    &b,
++                                    p,
++                                    false,
++                                )
+                                     || !crate::pipeline::extended_blend::shader_blend_supported(
+                                         a.pixel_format,
+                                         &b,
+@@ -473,6 +478,9 @@ pub fn graphics_state(
                                  a,
                                  first_alpha,
                                  p,
@@ -234,21 +237,20 @@ index 054c1ddb27a269a92d4a4fb44898f0b688ccc798..77cbd5e449f0c027b873038075eddfa2
                              false => None,
                          };
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 8bf234e21a65feafd940ff30b50c0ef43183b76b..f4169a61fbe1ddcfc311c76f83a2366a094c5406 100644
+index 5b17314bd9d4e5179a81e0a988108ce33780a0ad..efeb1c17e494c85b7ff02c534449342df128126b 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-@@ -926,8 +926,8 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
- ///
- /// Paths without that ordering guarantee — dynamic rendering / feedback-loop paths with empty
- /// `input_attachments`, devices lacking `RasterizationOrderColorAttachmentAccess`, arrayed
--/// fetches, or alpha planes past `IN_PLACE_COLORS` — refuse shader blending. Devices lacking
--/// ordered reads can still multiply a two-plane target using fixed-function blending.
-+/// fetches, or alpha planes past `IN_PLACE_COLORS` — refuse shader blending. The fixed-function mask
-+/// still works on an unordered device or on a feedback loop without ordered reads.
+@@ -928,7 +928,8 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
+ /// Refused: no input attachments (dynamic rendering / feedback-loop and `bare` paths), tile
+ /// images without coherent color reads
+ /// ([`tile_image_source_in_reads_both_planes_without_subpass_descriptors`] has them), arrayed
+-/// fetches, and alpha planes past `IN_PLACE_COLORS`.
++/// fetches, and alpha planes past `IN_PLACE_COLORS`. With feedback-loop layout support the
++/// fixed-function mask also works without input attachments on the ordered-capable profile.
  #[test]
- fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+ fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
      use crate::device::requirements::VkFeature;
-@@ -1081,17 +1081,81 @@ fn uncovered_two_plane_and_bgr10_blends_require_ordered_input_attachments() {
+@@ -1090,17 +1091,81 @@ fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
                  .unwrap_or_else(|e| panic!("ordered {name} L3: {e}"));
          }
  
