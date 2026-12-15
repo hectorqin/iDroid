@@ -32,11 +32,8 @@
     <string name="nav_start">啟動 iOS</string>
     <string name="nav_stop_failed">無法確認 iOS 是否已停止。請檢查畫面後再試一次。</string>
     <string name="nav_wifi_status">%1$s。Android：%2$s</string>
-    <string name="nav_detail_system">目前執行中系統的快捷操作</string>
-    <string name="nav_button_detail_system">輕點開啟目前系統的快捷操作，拖曳可移動按鈕。</string>
-    <string name="nav_mac_keyboard">顯示或隱藏鍵盤</string>
-    <string name="nav_watch_crown">按下數位錶冠</string>
-    <string name="nav_watch_side">按下側邊按鈕</string>
+    <string name="nav_settings_button">設定懸浮球</string>
+    <string name="nav_settings_button_detail">輕點開啟 iDroid 設定，拖曳可移動按鈕。</string>
     <string name="nav_output">Android 媒體輸出</string>
     <string name="nav_output_default">跟隨 Android 系統</string>
     <string name="nav_output_detail">只更改 iOS 聲音的偏好播放裝置。</string>

@@ -32,11 +32,8 @@
     <string name="nav_start">Jalankan iOS</string>
     <string name="nav_stop_failed">iOS belum dapat dipastikan berhenti. Periksa panel dan coba lagi.</string>
     <string name="nav_wifi_status">%1$s. Android: %2$s</string>
-    <string name="nav_detail_system">Pintasan untuk sistem yang sedang berjalan</string>
-    <string name="nav_button_detail_system">Ketuk untuk membuka pintasan sistem ini. Seret untuk memindahkan tombol.</string>
-    <string name="nav_mac_keyboard">Tampilkan atau sembunyikan keyboard</string>
-    <string name="nav_watch_crown">Tekan Digital Crown</string>
-    <string name="nav_watch_side">Tekan tombol samping</string>
+    <string name="nav_settings_button">Tombol pengaturan mengambang</string>
+    <string name="nav_settings_button_detail">Ketuk untuk membuka pengaturan iDroid. Seret untuk memindahkan tombol.</string>
     <string name="nav_output">Output media Android</string>
     <string name="nav_output_default">Setelan bawaan sistem</string>
     <string name="nav_output_detail">Hanya mengubah perangkat keluaran yang diutamakan untuk audio iOS.</string>

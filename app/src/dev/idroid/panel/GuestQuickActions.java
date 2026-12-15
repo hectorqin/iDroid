@@ -71,7 +71,10 @@ final class GuestQuickActions {
     private void updateButton() {
         boolean show = active && !changingPower && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
         if (show && floating == null) {
-            floating = new QuickButton(activity, prefs, this::show, device == Device.PHONE ? panel::home : null);
+            // Other panels get one host shortcut, not a guest menu or a hold gesture.
+            floating = device == Device.PHONE
+                    ? new QuickButton(activity, prefs, R.string.nav_title, this::show, panel::home)
+                    : new QuickButton(activity, prefs, R.string.nav_settings, this::openSettings, null);
             floating.attach(activity.findViewById(android.R.id.content));
         }
         if (floating != null) floating.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -160,10 +163,7 @@ final class GuestQuickActions {
     }
 
     private GridLayout grid(LinearLayout box) {
-        return grid(box, 4);
-    }
-
-    private GridLayout grid(LinearLayout box, int columns) {
+        final int columns = 4;
         GridLayout grid = new GridLayout(activity) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
                 int width = MeasureSpec.getSize(widthSpec);
@@ -374,16 +374,15 @@ final class GuestQuickActions {
                 ? R.string.nav_online : R.string.nav_limited);
     }
 
+    private void openSettings() {
+        if (active && Device.current(activity) == device) SettingsActivity.open(activity, false);
+    }
+
     void show() {
-        if (!active || changingPower || Device.current(activity) != device
+        if (device != Device.PHONE || !active || changingPower || Device.current(activity) != device
                 || (dialog != null && dialog.isShowing())) return;
         LinearLayout box = sheet(R.string.nav_title);
         box.setPadding(dp(9), dp(9), dp(9), dp(9));
-        if (device != Device.PHONE) {
-            companionActions(box);
-            present();
-            return;
-        }
         GridLayout nav = grid(box);
         tile(nav, R.string.nav_back, R.drawable.ic_tray_back, R.color.quick_navigation, () -> {
             if (panel.backStart(0, panel.getHeight() / 2f)) panel.backEnd(true);
@@ -407,8 +406,7 @@ final class GuestQuickActions {
         tile(tools, R.string.nav_wifi, R.drawable.nav_wifi, R.color.quick_icon, () -> guest('W'));
         tile(tools, R.string.nav_location, R.drawable.nav_location, R.color.quick_icon, () -> guest('L'));
         tile(tools, R.string.nav_toggle_assist, R.drawable.nav_assist, R.color.quick_icon, () -> guest('T'));
-        tile(tools, R.string.nav_settings, R.drawable.action_settings, R.color.quick_icon,
-                () -> SettingsActivity.open(activity, false));
+        tile(tools, R.string.nav_settings, R.drawable.action_settings, R.color.quick_icon, this::openSettings);
         tile(tools, R.string.nav_restart, R.drawable.action_restart, R.color.quick_restart,
                 () -> confirmPower(true));
         tile(tools, R.string.nav_shutdown, R.drawable.action_shutdown, R.color.quick_shutdown,
@@ -422,37 +420,6 @@ final class GuestQuickActions {
 
     private void openCenter(boolean controlCenter) {
         if (!panel.openCenter(controlCenter)) unavailable();
-    }
-
-    // Other systems use their own panel controls; never forward them to the iPhone helper.
-    private void companionActions(LinearLayout box) {
-        GridLayout row = grid(box, device == Device.MAC ? 3 : 4);
-        switch (device) {
-            case PAD:
-                tile(row, R.string.nav_home, R.drawable.action_home, R.color.quick_navigation, panel::home);
-                tile(row, panel.padZoomLabel(), R.drawable.action_zoom, R.color.quick_icon, panel::togglePadZoom);
-                break;
-            case MAC:
-                tile(row, R.string.nav_mac_keyboard, R.drawable.action_keyboard, R.color.quick_icon,
-                        activity::toggleMacQuickKeyboard);
-                break;
-            case WATCH:
-                tile(row, R.string.nav_watch_crown, R.drawable.action_crown, R.color.quick_navigation,
-                        () -> watchButton(true));
-                tile(row, R.string.nav_watch_side, R.drawable.action_side_button, R.color.quick_icon,
-                        () -> watchButton(false));
-                break;
-            default:
-                throw new IllegalStateException("No companion actions for " + device);
-        }
-        tile(row, R.string.nav_switch, R.drawable.nav_switch, R.color.quick_icon,
-                () -> SettingsActivity.open(activity, true));
-        tile(row, R.string.nav_settings, R.drawable.action_settings, R.color.quick_icon,
-                () -> SettingsActivity.open(activity, false));
-    }
-
-    private void watchButton(boolean crown) {
-        if (!activity.tapWatchButton(crown)) unavailable();
     }
 
     private Button choice(LinearLayout row, int label, int tint, Runnable action) {

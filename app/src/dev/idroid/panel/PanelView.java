@@ -1016,18 +1016,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return all;
     }
 
-    int padZoomLabel() {
-        // The quick action names the mode it will switch to, not the current mode.
-        return zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel;
-    }
-
-    void togglePadZoom() {
-        if (zoomButton == null) return;
-        zoomTakes = !zoomTakes;
-        zoomButton.setContentDescription(getContext().getString(padZoomLabel()));
-        zoomButton.invalidate();
-    }
-
     private final class ZoomButton extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -1035,7 +1023,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             super(context);
             setVisibility(INVISIBLE);
             setContentDescription(context.getString(R.string.pad_zoom_guest));
-            setOnClickListener(v -> togglePadZoom());
+            setOnClickListener(v -> {
+                zoomTakes = !zoomTakes;
+                setContentDescription(context.getString(zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
+                invalidate();
+            });
         }
 
         @Override

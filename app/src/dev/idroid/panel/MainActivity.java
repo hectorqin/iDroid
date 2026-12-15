@@ -289,17 +289,6 @@ public final class MainActivity extends Activity {
     }
 
     private boolean pendingQuickActions;
-    private boolean pendingMacQuickKeyboard;
-
-    boolean tapWatchButton(boolean crown) {
-        return watchCase != null && watchCase.tapButton(crown);
-    }
-
-    void toggleMacQuickKeyboard() {
-        if (macControls == null) return;
-        if (hasWindowFocus()) macControls.setKeyboardOpen(!macControls.isKeyboardOpen());
-        else pendingMacQuickKeyboard = true; // the dialog has just dismissed; wait for the IME's window
-    }
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
@@ -728,7 +717,6 @@ public final class MainActivity extends Activity {
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         if (mic != null) mic.focus(false);
         pendingQuickActions = false;
-        pendingMacQuickKeyboard = false;
         if (quickActions != null) quickActions.setActive(false);
         super.onPause();
     }
@@ -777,10 +765,6 @@ public final class MainActivity extends Activity {
             if (pendingQuickActions) {
                 pendingQuickActions = false;
                 quickActions.show();
-            }
-            if (pendingMacQuickKeyboard) {
-                pendingMacQuickKeyboard = false;
-                toggleMacQuickKeyboard();
             }
             applyImmersiveMode();
         } else {

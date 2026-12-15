@@ -209,19 +209,7 @@ final class PanelLink {
 
     /** Sends a HID key press/release on any usage page (0x07 keyboard, 0x0C consumer). */
     void hidKey(int page, int usage, boolean down) {
-        send(putKey(ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN), page, usage, down));
-    }
-
-    private static ByteBuffer putKey(ByteBuffer b, int page, int usage, boolean down) {
-        return b.putInt(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0);
-    }
-
-    /** Queue both halves of a tap together, never a release on the next connection. */
-    boolean tapKey(int usage) {
-        ByteBuffer tap = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        putKey(tap, PAGE_CONSUMER, usage, true);
-        putKey(tap, PAGE_CONSUMER, usage, false);
-        return sendInput(false, 0, tap);
+        send(packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0));
     }
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
@@ -261,12 +249,11 @@ final class PanelLink {
         sendInput(false, 0, packet);
     }
 
-    private boolean sendInput(boolean hasTime, long nanos, ByteBuffer packet) {
+    private void sendInput(boolean hasTime, long nanos, ByteBuffer packet) {
         synchronized (queueLock) {
-            if (!running || socket == null) return false;
+            if (!running || socket == null) return;
             outbox.enqueueInput(hasTime, nanos, packet.array());
             queueLock.notify();
-            return true;
         }
     }
 

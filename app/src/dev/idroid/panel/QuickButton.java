@@ -28,7 +28,7 @@ final class QuickButton extends FrameLayout {
     private float height, downX, downY;
     private int startX, startY, x, y;
 
-    QuickButton(Context context, SharedPreferences prefs, Runnable show, Runnable home) {
+    QuickButton(Context context, SharedPreferences prefs, int label, Runnable show, Runnable home) {
         super(context);
         this.prefs = prefs;
         right = prefs.getBoolean(RIGHT, true);
@@ -41,7 +41,7 @@ final class QuickButton extends FrameLayout {
         button.setPadding(0, 0, 0, 0);
         button.setImageResource(R.drawable.quick_button);
         button.setScaleType(ImageButton.ScaleType.MATRIX);
-        button.setContentDescription(context.getString(R.string.nav_title));
+        button.setContentDescription(context.getString(label));
         button.setOnClickListener(v -> show.run());
         if (home != null) button.setOnLongClickListener(v -> { home.run(); return true; });
         button.setOnTouchListener(this::touch);

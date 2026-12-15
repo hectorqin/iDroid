@@ -442,19 +442,20 @@ public final class SettingsActivity extends Activity {
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
         {
-            // The action menu follows the running guest; iPhone-only features stay separate.
+            // The other panels have a floating shortcut back here, not a guest action menu.
             LinearLayout guest = group(null);
-            row(guest, getString(R.string.nav_title),
-                    getString(current == Device.PHONE ? R.string.nav_detail : R.string.nav_detail_system), v -> {
-                startActivity(new android.content.Intent(this, MainActivity.class)
-                        .setAction(GuestQuickActions.ACTION)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
-            });
+            if (current == Device.PHONE) {
+                row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
+                    startActivity(new android.content.Intent(this, MainActivity.class)
+                            .setAction(GuestQuickActions.ACTION)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                    | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                });
+            }
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            ui.switchRow(guest, getString(R.string.nav_button), getString(current == Device.PHONE
-                            ? R.string.nav_button_detail : R.string.nav_button_detail_system),
+            ui.switchRow(guest, getString(current == Device.PHONE ? R.string.nav_button : R.string.nav_settings_button),
+                    getString(current == Device.PHONE ? R.string.nav_button_detail : R.string.nav_settings_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
             if (current == Device.PHONE) {

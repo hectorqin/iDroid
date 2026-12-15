@@ -32,11 +32,8 @@
     <string name="nav_start">iOS を起動</string>
     <string name="nav_stop_failed">iOS の終了を確認できませんでした。画面を確認し、もう一度お試しください。</string>
     <string name="nav_wifi_status">%1$s。Android：%2$s</string>
-    <string name="nav_detail_system">実行中のシステムのショートカット</string>
-    <string name="nav_button_detail_system">タップで現在のシステムのショートカットを開き、ドラッグで移動できます。</string>
-    <string name="nav_mac_keyboard">キーボードの表示を切り替え</string>
-    <string name="nav_watch_crown">Digital Crown を押す</string>
-    <string name="nav_watch_side">サイドボタンを押す</string>
+    <string name="nav_settings_button">設定のフローティングボタン</string>
+    <string name="nav_settings_button_detail">タップで iDroid の設定を開き、ドラッグで移動できます。</string>
     <string name="nav_output">Android のメディア出力</string>
     <string name="nav_output_default">システムの既定</string>
     <string name="nav_output_detail">iOS の音声の優先出力先だけを変更します。</string>

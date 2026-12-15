@@ -32,11 +32,8 @@
     <string name="nav_start">Start iOS</string>
     <string name="nav_stop_failed">Could not confirm that iOS stopped. Check the panel and try again.</string>
     <string name="nav_wifi_status">%1$s. Android: %2$s</string>
-    <string name="nav_detail_system">Shortcuts for the running system</string>
-    <string name="nav_button_detail_system">Tap to open this system’s shortcuts. Drag to move the button.</string>
-    <string name="nav_mac_keyboard">Toggle keyboard</string>
-    <string name="nav_watch_crown">Press Digital Crown</string>
-    <string name="nav_watch_side">Press side button</string>
+    <string name="nav_settings_button">Floating settings button</string>
+    <string name="nav_settings_button_detail">Tap to open iDroid settings. Drag to move the button.</string>
     <string name="nav_output">Android media output</string>
     <string name="nav_output_default">System default</string>
     <string name="nav_output_detail">This changes the preferred device for iOS audio only.</string>
