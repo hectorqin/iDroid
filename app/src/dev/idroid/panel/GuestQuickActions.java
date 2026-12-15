@@ -246,6 +246,15 @@ final class GuestQuickActions {
         if (device != Device.PHONE || !Installer.quickAction(activity, (byte)command)) unavailable();
     }
 
+    private void mediaOutput() {
+        try {
+            if (android.media.MediaRouter2.getInstance(activity).showSystemOutputSwitcher()) return;
+        } catch (SecurityException denied) {
+            // The system may restrict the picker.
+        }
+        unavailable();
+    }
+
     private String network() {
         ConnectivityManager cm = activity.getSystemService(ConnectivityManager.class);
         NetworkCapabilities n = cm == null ? null : cm.getNetworkCapabilities(cm.getActiveNetwork());
@@ -297,6 +306,10 @@ final class GuestQuickActions {
                 () -> confirmPower(true));
         tile(tools, R.string.nav_shutdown, R.drawable.action_shutdown, R.color.quick_shutdown,
                 () -> confirmPower(false));
+        if (Build.VERSION.SDK_INT >= 34) {
+            tile(tools, R.string.nav_output, R.drawable.nav_output, R.color.quick_icon,
+                    this::mediaOutput);
+        }
         present();
     }
 

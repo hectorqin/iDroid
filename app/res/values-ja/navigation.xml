@@ -36,4 +36,5 @@
     <string name="nav_mac_keyboard">キーボードの表示を切り替え</string>
     <string name="nav_watch_crown">Digital Crown を押す</string>
     <string name="nav_watch_side">サイドボタンを押す</string>
+    <string name="nav_output">Android のメディア出力</string>
 </resources>

@@ -53,9 +53,8 @@ final class PanelLink {
     interface Listener {
         /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
         void onFrame(int width, int height, ByteBuffer pixels);
-        void onPower(boolean on);
-        /** How often iOS draws at most, a second: what this screen should refresh at. */
-        void onRefreshRate(int hz);
+        /** Power and maximum refresh rate from the same display notification. */
+        void onPower(PanelLink source, boolean on, int hz);
         void onConnection(PanelLink source, boolean connected);
     }
 
@@ -89,6 +88,12 @@ final class PanelLink {
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
         writer.start();
+    }
+
+    void refreshDisplayRotation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.refreshDisplayRotation();
     }
 
     void stop() {
@@ -206,6 +211,14 @@ final class PanelLink {
         return sendInput(false, 0, tap);
     }
 
+    // One outbox entry: a reconnect or batch boundary must not split the two key records.
+    void tapReturn() {
+        ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        send(pair);
+    }
+
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
     void ringer(boolean ring) {
         if (ringerSet && ringer == ring) return;
@@ -281,8 +294,7 @@ final class PanelLink {
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt();
                     if (magic == POWER) {
-                        if (b > 0) listener.onRefreshRate(b);
-                        listener.onPower(a != 0);
+                        listener.onPower(this, a != 0, b);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
