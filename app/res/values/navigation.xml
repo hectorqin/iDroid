@@ -14,6 +14,7 @@
     <string name="nav_online">Online</string>
     <string name="nav_limited">Unverified</string>
     <string name="nav_enable_assist">Enable iOS AssistiveTouch</string>
+    <string name="nav_toggle_assist">Toggle iOS AssistiveTouch</string>
     <string name="nav_title">Guest quick actions</string>
     <string name="nav_detail">AssistiveTouch, Wi-Fi, location and guest controls</string>
     <string name="nav_button">Floating quick actions button</string>

@@ -14,6 +14,7 @@
     <string name="nav_online">Online</string>
     <string name="nav_limited">Belum terverifikasi</string>
     <string name="nav_enable_assist">Aktifkan AssistiveTouch iOS</string>
+    <string name="nav_toggle_assist">Alihkan AssistiveTouch iOS</string>
     <string name="nav_title">Tindakan cepat sistem tamu</string>
     <string name="nav_detail">AssistiveTouch, Wi-Fi, lokasi, dan kontrol sistem tamu</string>
     <string name="nav_button">Tombol tindakan cepat mengambang</string>

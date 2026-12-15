@@ -13,6 +13,7 @@
     <string name="nav_online">已聯網</string>
     <string name="nav_limited">未驗證網際網路</string>
     <string name="nav_enable_assist">開啟 iOS 原生懸浮球</string>
+    <string name="nav_toggle_assist">切換 iOS 原生懸浮球</string>
     <string name="nav_title">客體快捷操作</string>
     <string name="nav_detail">輔助觸控、Wi-Fi、定位及客體控制</string>
     <string name="nav_button">快捷操作懸浮球</string>

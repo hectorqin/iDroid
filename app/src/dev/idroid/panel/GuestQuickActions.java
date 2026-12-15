@@ -299,7 +299,7 @@ final class GuestQuickActions {
                 () -> openCenter(false));
         tile(tools, R.string.nav_wifi, R.drawable.nav_wifi, R.color.quick_icon, () -> guest('W'));
         tile(tools, R.string.nav_location, R.drawable.nav_location, R.color.quick_icon, () -> guest('L'));
-        tile(tools, R.string.nav_enable_assist, R.drawable.nav_assist, R.color.quick_icon, () -> guest('E'));
+        tile(tools, R.string.nav_toggle_assist, R.drawable.nav_assist, R.color.quick_icon, () -> guest('T'));
         tile(tools, R.string.nav_settings, R.drawable.action_settings, R.color.quick_icon,
                 () -> SettingsActivity.open(activity, false));
         tile(tools, R.string.nav_restart, R.drawable.action_restart, R.color.quick_restart,
