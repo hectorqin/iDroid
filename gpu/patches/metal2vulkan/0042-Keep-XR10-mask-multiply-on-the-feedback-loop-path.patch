@@ -14,25 +14,25 @@ Signed-off-by: hector <14220132+hectorqin@users.noreply.github.com>
  .../metal2vulkan/src/pipeline/color_writes.rs |  5 +-
  .../src/pipeline/extended_blend.rs            | 33 ++++++---
  .../src/pipeline/extended_blend/tests.rs      | 21 ++++--
- .../src/pipeline/link/graphics.rs             |  3 +
+ .../src/pipeline/link/graphics.rs             |  7 +-
  .../tests/engine_extended_range/targets.rs    | 73 ++++++++++++++++---
- 7 files changed, 114 insertions(+), 33 deletions(-)
+ 7 files changed, 117 insertions(+), 34 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 30625b8e5b3c0d996d9365da4847cace84c4c1d1..84efabab015daad814a5a80cf20a427c2b61b9dd 100644
+index 84efabab015daad814a5a80cf20a427c2b61b9dd..0ae222b522a99749fb37abd945470c7daca1e69e 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2467;
-+pub const SEMANTICS_VERSION: u32 = 2468;
+-pub const SEMANTICS_VERSION: u32 = 2468;
++pub const SEMANTICS_VERSION: u32 = 2469;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index 1e8ac26059f95a5bc06a0f61fd00866185177116..d03122cda1843f2e54603f0495f2e1d0ef7dd858 100644
+index 3afaf2d99386b6af69a2ebb57973b84fbfc811f0..3b9b1fd177886d2d4b46c930c2db0b7d131ad7f8 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 @@ -99,7 +99,15 @@ pub(super) fn plan(
@@ -209,10 +209,21 @@ index 2904baf261fdfff517a3184b8fb00cdff0131785..e473fb5fdcae2637ee56623023c9540c
          .expect("a blend");
      assert_eq!(b.lanes, None);
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index c70085f5f03461359df9ca063b8128d88e025975..61387040f62b137fd31c265f4110b213c52dc869 100644
+index 054c1ddb27a269a92d4a4fb44898f0b688ccc798..77cbd5e449f0c027b873038075eddfa283eaf35d 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -464,6 +464,9 @@ pub fn graphics_state(
+@@ -440,7 +440,9 @@ pub fn graphics_state(
+                                     // Lowering checked every required plane. An ordinary color
+                                     // fetch can also be in place, so preserve native blends.
+                                     return features.contains(&VkFeature::ShaderTileImageColorReadAccess)
+-                                        && !crate::pipeline::extended_blend::covered(a.pixel_format, &b, p);
++                                        && !crate::pipeline::extended_blend::covered(
++                                            a.pixel_format, &b, p, false,
++                                        );
+                                 }
+                                 if !features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess) {
+                                     return false;
+@@ -470,6 +472,9 @@ pub fn graphics_state(
                                  a,
                                  first_alpha,
                                  p,
@@ -223,7 +234,7 @@ index c70085f5f03461359df9ca063b8128d88e025975..61387040f62b137fd31c265f4110b213
                              false => None,
                          };
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index c54c8e28bd34eb6d78ef543048342f488c176954..4a5a815367badfefc6ddfcae9b0017d7087372bf 100644
+index 8bf234e21a65feafd940ff30b50c0ef43183b76b..17eff268c5088aa683a906e5cb5689218edb973e 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -926,8 +926,8 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {

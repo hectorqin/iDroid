@@ -178,9 +178,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void sampleFrames() {
+        // The diagnostics window may be on a different display or running at a
+        // different rate. Record the panel's rate alongside the frame sample.
+        Display display = getDisplay();
+        int hz = display == null ? 0 : Math.round(display.getRefreshRate());
         synchronized (lock) {
             if (stats != null && stats == Kernel.stats && !stats.ended())
-                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline);
+                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline,
+                        externalHolder == null ? hz : 0);
         }
     }
 
@@ -1120,11 +1125,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         layoutScreen(w, h);
     }
 
-    /** Clears any stale CPU fallback bitmap once the GPU layer has completed on screen. */
+    /** Clears the CPU fallback bitmap and its staging buffer once the GPU layer has completed on screen. */
     void onLayerShown() {
         if (!DisplayLink.onScreen(this)) return;
         boolean hadFrame;
         synchronized (lock) {
+            if (link != null) link.releaseFrameBuffer();
             hadFrame = frame != null;
             frame = null;
         }
@@ -1231,7 +1237,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // ---- the link (its reader thread) ----
 
     @Override
-    public void onFrame(int width, int height, ByteBuffer pixels) {
+    public boolean onFrame(int width, int height, ByteBuffer pixels) {
         if (DisplayLink.onScreen(this)) {
             boolean hadFrame;
             synchronized (lock) {
@@ -1240,7 +1246,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 ++linkFrames;
             }
             if (hadFrame) draw();
-            return;
+            return false;
         }
         boolean resized = false;
         synchronized (lock) {
@@ -1260,6 +1266,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (lw > 0 && lh > 0) layoutScreen(lw, lh);
         }
         draw();
+        return true;
     }
 
     private void syncCursorLayer() {
