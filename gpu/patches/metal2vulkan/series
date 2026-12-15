@@ -39,4 +39,5 @@ Runtime-omit-final-stores-of-memoryless-multisample-.patch
 Runtime-cache-VkFramebuffer-objects-across-passes-wi.patch
 Blend-extended-range-targets-through-coherent-tile-i.patch
 Runtime-cache-Vulkan-format-features-per-device.patch
+Without-raster-order-restart-before-a-split-fetch-dr.patch
 Keep-XR10-mask-multiply-on-the-feedback-loop-path.patch
