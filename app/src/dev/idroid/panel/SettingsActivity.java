@@ -273,6 +273,33 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == REQUEST_LAN && results.length > 0) {
+            getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
+            if (lanDetail != null) lanDetail.setText(lanSummary());
+        } else if (request == MicLink.REQUEST) {
+            boolean granted = results.length > 0 &&
+                    results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            MicLink.toggle(this, granted);
+            render();
+            if (!granted && results.length > 0 && !isFinishing() && !isDestroyed()
+                    && !shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO)) {
+                new AlertDialog.Builder(this).setTitle(R.string.mic_input).setMessage(R.string.mic_denied)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.settings_title, (dialog, which) -> {
+                            try {
+                                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        android.net.Uri.fromParts("package", getPackageName(), null)));
+                            } catch (ActivityNotFoundException e) {
+                                openSettingsAction(Settings.ACTION_SETTINGS);
+                            }
+                        }).show();
+            }
+        }
+    }
+
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
@@ -1184,32 +1211,6 @@ public final class SettingsActivity extends Activity {
                     android.net.Uri.fromParts("package", getPackageName(), null)));
         } catch (ActivityNotFoundException e) {
             openSettingsAction(Settings.ACTION_SETTINGS);
-        }
-    }
-
-    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
-        super.onRequestPermissionsResult(code, permissions, results);
-        if (code == REQUEST_LAN && results.length > 0) {
-            getSharedPreferences("panel", MODE_PRIVATE).edit().putBoolean("lanAsked", true).apply();
-            if (lanDetail != null) lanDetail.setText(lanSummary());
-        } else if (code == MicLink.REQUEST) {
-            boolean granted = results.length > 0 &&
-                    results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
-            MicLink.toggle(this, granted);
-            render();
-            if (!granted && results.length > 0 && !isFinishing() && !isDestroyed()
-                    && !shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO)) {
-                new AlertDialog.Builder(this).setTitle(R.string.mic_input).setMessage(R.string.mic_denied)
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .setPositiveButton(R.string.settings_title, (dialog, which) -> {
-                            try {
-                                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        android.net.Uri.fromParts("package", getPackageName(), null)));
-                            } catch (ActivityNotFoundException e) {
-                                openSettingsAction(Settings.ACTION_SETTINGS);
-                            }
-                        }).show();
-            }
         }
     }
 
