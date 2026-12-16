@@ -788,6 +788,15 @@ public final class MainActivity extends Activity {
         }
     }
 
+    void openGpuSetup() {
+        if (isFinishing() || isDestroyed()) return;
+        startActivity(new android.content.Intent(this, SetupActivity.class)
+                .putExtra(SetupActivity.GPU_STEP, true)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        finish();
+    }
+
     @Override
     protected void onStart() {
         super.onStart();
@@ -846,13 +855,7 @@ public final class MainActivity extends Activity {
                                 : app.getString(R.string.status_failed_detail));
                 // The guide's GPU step says what the device lacks, and is where CPU rendering
                 // can be chosen: a system installed by a version that drew on the CPU unasked.
-                if (Kernel.gpuRequired()) runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    startActivity(new android.content.Intent(app, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                    finish();
-                });
+                if (Kernel.gpuRequired()) runOnUiThread(this::openGpuSetup);
             } else if (first) {
                 panel.clearFailure();  // a first boot on its way is not the failure the last one left
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));

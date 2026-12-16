@@ -479,6 +479,10 @@ final class GuestQuickActions {
                 changingPower = false;
                 updateButton();
                 if (result == Kernel.PowerResult.BOOT_FAILED) {
+                    if (Kernel.gpuRequired()) {
+                        activity.openGpuSetup();
+                        return;
+                    }
                     // Do not recreate here: onStart would retry the failed boot and hide the error.
                     panel.showFailure(activity.getString(R.string.status_failed),
                             activity.getString(R.string.status_failed_detail));
