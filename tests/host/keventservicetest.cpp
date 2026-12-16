@@ -157,10 +157,6 @@ void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
-namespace trap {
-// This fixture drives Mach/workqueue events and has no ICMP descriptors.
-bool icmp_poll_err_is_readable(int) { return false; }
-}
 namespace proc {
 int32_t self_pid() { return 1; }
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
@@ -168,6 +164,9 @@ bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false;
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
 void kevent_request(bool manager) { ++requests[manager]; }
+}
+namespace trap {
+bool icmp_poll_err_is_readable(int) { return false; }
 }
 namespace ipc {
 void set_ready_batch_hook(ReadyBatchHook) {}
