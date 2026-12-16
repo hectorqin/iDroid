@@ -819,7 +819,10 @@ public final class MainActivity extends Activity {
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
             if (state != Kernel.State.FAILED) {
                 startLink.start(PanelLink.socketPath(app));
-                startSound.start(AudioLink.socketPath(app));
+                startSound.start(AudioLink.socketPath(app),
+                        Device.current(app) == Device.PHONE
+                                ? app.getSystemService(android.media.AudioManager.class) : null,
+                        Kernel.generation());
             }
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link

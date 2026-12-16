@@ -3,8 +3,10 @@
 package dev.idroid.panel;
 
 import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
@@ -52,11 +54,32 @@ final class AudioLink {
     // The UI can select an output while the audio thread opens or replaces its track.
     // Guard the reference and every UI access through it against release().
     private AudioTrack routingTrack;
-    private AudioDeviceInfo preferredOutput;
+    private static final SessionAudioOutput SESSION_OUTPUT = new SessionAudioOutput();
+    private static boolean observingOutputs;
+    private AudioManager outputs;
+    private SessionAudioOutput.Selection outputSelection = new SessionAudioOutput.Selection();
     private volatile boolean reprimeForOutput;
 
     synchronized AudioDeviceInfo preferredOutput() {
-        return preferredOutput;
+        int selected = outputSelection.get();
+        if (selected == SessionAudioOutput.Selection.DEFAULT || outputs == null) return null;
+        for (AudioDeviceInfo output : outputs.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (output.getId() == selected && output.isSink()) return output;
+        }
+        outputSelection.clearIf(selected);
+        return null;
+    }
+
+    // The listener belongs to the app's audio manager, not to the transient panel link.
+    private static synchronized void observeOutputs(AudioManager manager) {
+        if (observingOutputs) return;
+        manager.registerAudioDeviceCallback(new AudioDeviceCallback() {
+            @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+                for (AudioDeviceInfo output : removed)
+                    if (output.isSink()) SESSION_OUTPUT.removed(output.getId());
+            }
+        }, null);
+        observingOutputs = true;
     }
 
     synchronized AudioDeviceInfo routedOutput() {
@@ -64,10 +87,10 @@ final class AudioLink {
     }
 
     synchronized boolean preferOutput(AudioDeviceInfo output) {
-        if (output == preferredOutput || (output != null && preferredOutput != null
-                && output.getId() == preferredOutput.getId())) return running;
-        if (!running || (output != null && !output.isSink())) return false;
-        preferredOutput = output;
+        if (!running || outputs == null || (output != null && !output.isSink())) return false;
+        int selected = output == null ? SessionAudioOutput.Selection.DEFAULT : output.getId();
+        if (selected == outputSelection.get()) return true;
+        outputSelection.set(selected);
         reprimeForOutput = routingTrack != null;
         return true;
     }
@@ -87,6 +110,7 @@ final class AudioLink {
     }
 
     private synchronized AudioTrack openTrack(int rate, int mask, int bufferBytes) {
+        AudioDeviceInfo preferredOutput = preferredOutput();
         // An OEM can pin a low-latency track to the system route. For an explicit
         // device prefer a normal media track, still scoped to iDroid alone.
         AudioTrack track = new AudioTrack.Builder()
@@ -103,7 +127,7 @@ final class AudioLink {
                 .build();
         routingTrack = track;
         if (preferredOutput != null && !setTrackOutput(track, preferredOutput))
-            preferredOutput = null;  // a removed device must not prevent playback
+            outputSelection.clearIf(preferredOutput.getId());  // a removed device must not prevent playback
         reprimeForOutput = false;
         return track;
     }
@@ -134,6 +158,16 @@ final class AudioLink {
         started = true;
         thread = new Thread(this::run, "audio-link");
         thread.start();
+    }
+
+    synchronized void start(File path, AudioManager manager, int generation) {
+        if (!running || started || path == null) return;
+        if (manager != null) {
+            outputs = manager;
+            outputSelection = SESSION_OUTPUT.forBoot(generation);
+            observeOutputs(manager);
+        }
+        start(path);
     }
 
     void stop() {
