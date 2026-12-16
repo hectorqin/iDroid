@@ -137,8 +137,10 @@ and the phone's code patches (chosen by the cache's UUID; the functions are the 
   server at every change of the display's state and SpringBoard's backlight watchdog ends
   SpringBoard every 100 seconds. `fwprep registry` adds an `AppleARMBacklight` under the
   tree's `backlight` node where the node has an LCD's current table, with the brightness
-  range and calibration from the tree's own product values. The brightness the guest sets
-  goes nowhere: the host's screen has its own.
+  range and calibration from the tree's own product values. The phone publishes the same
+  virtual control on its OLED panel so CoreBrightness can track the slider. The last word
+  of IDPW carries its 16.16 position plus one (zero means unavailable). An opt-in setting
+  applies it to the iDroid window only, leaving Android system brightness alone.
 
 From the shell, boot an iPad's root with `ikernel` itself, as the app does:
 
@@ -164,7 +166,8 @@ presenting each swap's surface via `AHardwareBuffer` straight to the app's layer
 copy, at the screen's refresh rate. When the APK is built after `scripts/gpu-sources.sh` and
 `scripts/build-gpu.sh`, the app carries `libgpuhost.so`, `libreims_vgpu.so`,
 `libreims_vgpu_compile.so`, and `reims-graphics.bundle` and starts `gpu-host` automatically
-(`Gpu.java`); otherwise it falls back to CPU rendering.
+(`Gpu.java`). Where the host does not start, the app boots iOS on the CPU only if the user
+chose CPU rendering in the setup guide (`Gpu.cpuAllowed`).
 
 See [gpu/README.md](../gpu/README.md) for the GPU architecture, build/test instructions, and
 benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep dives.
