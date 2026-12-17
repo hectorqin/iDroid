@@ -362,6 +362,33 @@ struct PlaneCopy {
   int x0, x1, y0;  // its texels [x0, x1) of rows y0 + row
   Walk walk[2];    // in the source's planes (one for an RGB source)
   bool read[2];    // which source planes it reads
+
+  // Y'CbCr to RGB without a quarter turn (in particular, a detached video
+  // layer). Each source plane stays on one sample row across the output row.
+  // Choose the depth once, and keep the walks and layouts local to the loop.
+  template <bool ten>
+  void yuv_to_rgb(int first, int last) const {
+    const Plane luma = s->pl[0], chroma = s->pl[1], out = d->pl[0];
+    const Walk y = walk[0], uv = walk[1];
+    const Format dst = d->f;
+    const Csc matrix = *k;
+    static constexpr int at[2] = {0, 1};
+    for (int row = first; row < last; ++row) {
+      uint8_t* q = out.p + uint64_t(y0 + row) * out.stride + 4 * x0;
+      int64_t lx = y.x0 + y.dyx * row, cx = uv.x0 + uv.dyx * row;
+      const int32_t ly = int32_t(y.y0 + y.dyy * row), cy = int32_t(uv.y0 + uv.dyy * row);
+      for (int x = x0; x < x1; ++x, q += 4) {
+        uint32_t in[3];
+        sample(luma, int32_t(lx), ly, at, 1, ten, in);
+        sample(chroma, int32_t(cx), cy, at, 2, ten, in + 1);
+        lx += y.dxx, cx += uv.dxx;
+        q[dst.r] = code8(apply(matrix, 0, in));
+        q[dst.g] = code8(apply(matrix, 1, in));
+        q[dst.b] = code8(apply(matrix, 2, in));
+        q[dst.a] = 255;  // Y'CbCr is opaque, even when laid over another layer.
+      }
+    }
+  }
 };
 
 void copy_rows(void* ctx, int first, int last) {
@@ -369,6 +396,11 @@ void copy_rows(void* ctx, int first, int last) {
   const Image& s = *c.s;
   const Image& d = *c.d;
   const Csc& k = *c.k;
+  if (s.yuv() && !d.yuv() && !c.walk[0].dxy && !c.walk[1].dxy) {
+    if (s.ten()) c.yuv_to_rgb<true>(first, last);
+    else c.yuv_to_rgb<false>(first, last);
+    return;
+  }
   const Plane& out = d.pl[c.plane];
   static constexpr int kYuvAt[2] = {0, 1};
   const int rgb_at[4] = {s.f.r, s.f.g, s.f.b, s.f.a};
@@ -386,8 +418,12 @@ void copy_rows(void* ctx, int first, int last) {
       } else {
         sample(s.pl[0], int32_t(px[0]), int32_t(py[0]), rgb_at, 4, false, in);
       }
+      for (int i = 0; i < 2; ++i) px[i] += c.walk[i].dxx, py[i] += c.walk[i].dxy;
       uint8_t* q = line + uint64_t(x) * out.bpe;
-      if (!d.yuv() && c.over) {
+      // The layer over a video may be clear over most of the picture. Transparent
+      // black leaves all four bytes alone, and an opaque sample replaces them.
+      if (c.over && in[3] != 65535) {
+        if (!(in[0] | in[1] | in[2] | in[3])) continue;
         const uint32_t keep = 65535 - in[3];
         for (int i = 0; i < 3; ++i)
           q[d_at[i]] = code8(std::min<uint32_t>(65535, apply(k, i, in) + (unit8(q[d_at[i]]) * keep + 32767) / 65535));
@@ -414,7 +450,6 @@ void copy_rows(void* ctx, int first, int last) {
           q[0] = code8(cb), q[1] = code8(cr);
         }
       }
-      for (int i = 0; i < 2; ++i) px[i] += c.walk[i].dxx, py[i] += c.walk[i].dxy;
     }
   }
 }

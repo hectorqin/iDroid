@@ -10,6 +10,7 @@ import android.media.AudioManager;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.os.Process;
 import android.util.Log;
 
 import java.io.DataInputStream;
@@ -50,6 +51,7 @@ final class AudioLink {
     private File path;
     private volatile HostSocket socket;
     private Thread thread;
+    private android.content.Context app;
     private volatile int latencyMs;
     // The UI can select an output while the audio thread opens or replaces its track.
     // Guard the reference and every UI access through it against release().
@@ -122,7 +124,7 @@ final class AudioLink {
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(preferredOutput == null
+                .setPerformanceMode(preferredOutput == null && !systemAudioEffects())
                         ? AudioTrack.PERFORMANCE_MODE_LOW_LATENCY : AudioTrack.PERFORMANCE_MODE_NONE)
                 .build();
         routingTrack = track;
@@ -147,27 +149,35 @@ final class AudioLink {
         return latencyMs;
     }
 
+    /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */
+    private boolean systemAudioEffects() {
+        return app != null && Device.current(app) == Device.PHONE
+                && app.getSharedPreferences("panel", 0)
+                .getBoolean(MainActivity.AUDIO_EFFECTS, false);
+    }
+
     /** The socket a system serves the speaker on, beside the device's root (--audio-socket). */
     static File socketPath(android.content.Context c) {
         return new File(Kernel.home(c), "audio.sock");
     }
 
-    synchronized void start(File path) {
+    synchronized void start(android.content.Context app, File path) {
         if (!running || started || path == null) return;
+        this.app = app == null ? null : app.getApplicationContext();
         this.path = path;
         started = true;
         thread = new Thread(this::run, "audio-link");
         thread.start();
     }
 
-    synchronized void start(File path, AudioManager manager, int generation) {
+    synchronized void start(android.content.Context app, File path, AudioManager manager, int generation) {
         if (!running || started || path == null) return;
         if (manager != null) {
             outputs = manager;
             outputSelection = SESSION_OUTPUT.forBoot(generation);
             observeOutputs(manager);
         }
-        start(path);
+        start(app, path);
     }
 
     void stop() {
@@ -185,7 +195,19 @@ final class AudioLink {
         if (t != null) t.interrupt();
     }
 
+    private static void raiseAudioPriority() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (SecurityException | IllegalArgumentException e) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            } catch (SecurityException | IllegalArgumentException ignored) {
+            }
+        }
+    }
+
     private void run() {
+        raiseAudioPriority();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
         while (running) {

@@ -162,6 +162,12 @@ void live_remove(ThreadHost* th) {
   }
 }
 
+bool live_has(const ThreadHost* th) {
+  for (auto& slot : g_live)
+    if (slot.load(std::memory_order_acquire) == th) return true;
+  return false;
+}
+
 ThreadHost* live_find(uint32_t port) {
   if (!port) return nullptr;
   for (auto& slot : g_live) {
@@ -867,6 +873,8 @@ void threads_retired_reset() {
     if (slot.load() != g_tls_th) slot.store(nullptr);
 }
 
+bool thread_registered(const ThreadHost* th) { return live_has(th); }
+
 ThreadHost* thread_prepare() {
   // 256 KiB, aligned to its size so the handler finds the block from sp.
   constexpr uint64_t kSize = ThreadHost::kStackSize;
@@ -1064,25 +1072,40 @@ bool probe_hit(ucontext_t* uc) {
   while (i < g_nprobes && m.pc != g_probes[i].addr && m.pc != g_probes[i].addr + 4) ++i;
   if (i == g_nprobes) return false;
 
-  // VTRegisterVideoDecoderWithInfo(codec, info, factory). Two threads can
-  // trap before either restores the instruction. Update each saved context
-  // before retrying, even if the other thread owns the patching step.
-  if (g_decoder_registration && m.pc == avc::kRegistration) {
-    if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::kFactory) {
-      m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
-      if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
-    } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 && m.regs[2] == avc::kHevcFactory) {
-      m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
-      if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+  // VTRegisterVideoDecoderWithInfo(codec, info, factory) on iPhone, or the first
+  // VTDecompressionSessionCreateWithOptions entry on macOS. Two threads can trap
+  // before either restores the instruction. Update each saved context before
+  // retrying, even if the other thread owns the patching step.
+  bool redirect_mac_create = false;
+  if (g_decoder_registration) {
+    if (avc::active.create_session && m.pc == avc::active.create_session) {
+      redirect_mac_create = true;
+    } else if (!avc::active.create_session && m.pc == avc::active.registration) {
+      if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::active.factory) {
+        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
+        if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
+      } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 &&
+                 m.regs[2] == avc::active.hevc_factory) {
+        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
+        if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+      }
     }
   }
-  if (g_probe_busy.test_and_set(std::memory_order_acquire)) return true;
+  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+    if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
+    return true;
+  }
   ReleaseProbe release;
   for (int k = i; k < g_nprobes; ++k) {
     Probe& p = g_probes[k];
     if (m.pc == p.addr && p.armed) {
       if (g_decoder_registration) {
-        if (avc::registered == avc::requested) p.hits_left = 1;
+        if (redirect_mac_create) {
+          p.hits_left = 1;
+          logf("ikernel: registering Android video decoder in %s", g_exe_path);
+        } else if (avc::registered == avc::requested) {
+          p.hits_left = 1;
+        }
       } else {
         logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
              (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
@@ -1104,6 +1127,7 @@ bool probe_hit(ucontext_t* uc) {
         memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
         p.rearm_armed = poke(p.addr + 4, kRearmBrk);
       }
+      if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
       return true;
     }
     if (m.pc == p.addr + 4 && p.rearm_armed) {
@@ -1125,6 +1149,130 @@ bool probe_hit(ucontext_t* uc) {
   return false;
 }
 
+namespace {
+
+bool parse_maps_range(const char* line, uint64_t* lo_out, uint64_t* hi_out) {
+  auto parse_hex = [](const char*& p, uint64_t* out) -> bool {
+    uint64_t v = 0;
+    bool any = false;
+    while (*p) {
+      char c = *p;
+      uint64_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + c - 'a');
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + c - 'A');
+      else break;
+      v = (v << 4) | d;
+      any = true;
+      ++p;
+    }
+    *out = v;
+    return any;
+  };
+  const char* p = line;
+  if (!parse_hex(p, lo_out) || *p != '-') return false;
+  ++p;
+  return parse_hex(p, hi_out) && (*p == ' ' || *p == '\t');
+}
+
+bool is_tweak_dylib_path(const char* path, const char** base_out) {
+  if (!path) return false;
+  if (strstr(path, "/MobileSubstrate/DynamicLibraries/") == nullptr &&
+      strstr(path, "/TweakInject/") == nullptr) {
+    return false;
+  }
+  size_t len = strlen(path);
+  if (len <= 6 || strcmp(path + len - 6, ".dylib") != 0) return false;
+  const char* base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  static const char* const kInfra[] = {
+      "TweakInject.dylib",    "libinjector.dylib",      "libellekit.dylib",
+      "libsubstrate.dylib",   "CydiaSubstrate.dylib",   "MobileSafety.dylib",
+      "libhooker.dylib",      "libsubstitute.dylib",    "Substitute.dylib",
+      "SubstrateLoader.dylib","SubstrateInserter.dylib","libobjc-trampolines.dylib",
+      "libSandy.dylib",       "libSandySupport.dylib",
+  };
+  for (const char* inf : kInfra)
+    if (strcmp(base, inf) == 0) return false;
+  *base_out = base;
+  return true;
+}
+
+void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
+  if (!proc::tweak_injected(proc::self_pid())) return;
+  uint64_t addrs[66];
+  int naddrs = 0;
+  addrs[naddrs++] = pc & 0x0000007FFFFFFFFFull;
+  addrs[naddrs++] = lr & 0x0000007FFFFFFFFFull;
+  for (int i = 0; i < 64 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t pair[2] = {};
+    if (!read_guest(fp, pair, sizeof pair)) break;
+    addrs[naddrs++] = pair[1] & 0x0000007FFFFFFFFFull;
+    if (pair[0] <= fp) break;
+    fp = pair[0];
+  }
+
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+
+  int best_idx = 9999;
+  char best_name[128] = {};
+  char loaded[240] = {};
+  size_t loaded_len = 0;
+
+  char buf[1024];
+  char line[512];
+  size_t linelen = 0;
+  auto process_line = [&]() {
+    line[linelen] = 0;
+    uint64_t lo = 0, hi = 0;
+    if (!parse_maps_range(line, &lo, &hi)) return;
+    const char* p = strchr(line, '/');
+    if (!p) return;
+    const char* base = nullptr;
+    if (!is_tweak_dylib_path(p, &base)) return;
+    for (int i = 0; i < naddrs; ++i) {
+      if (addrs[i] >= lo && addrs[i] < hi && i < best_idx) {
+        best_idx = i;
+        snprintf(best_name, sizeof best_name, "%s", base);
+        break;
+      }
+    }
+    if (strstr(loaded, base) == nullptr && loaded_len + strlen(base) + 3 < sizeof loaded) {
+      if (loaded_len > 0) {
+        loaded[loaded_len++] = ',';
+        loaded[loaded_len++] = ' ';
+      }
+      size_t bl = strlen(base);
+      memcpy(loaded + loaded_len, base, bl);
+      loaded_len += bl;
+      loaded[loaded_len] = 0;
+    }
+  };
+  for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) {
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[i] == '\n') {
+        process_line();
+        linelen = 0;
+      } else if (linelen + 1 < sizeof line) {
+        line[linelen++] = buf[i];
+      }
+    }
+  }
+  if (linelen > 0) process_line();
+  close(fd);
+
+  if (best_name[0]) {
+    logf("ikernel: crash backtrace matched tweak %s (frame %d)", best_name, best_idx);
+    proc::note_tweak_culprit(best_name, true);
+  } else if (loaded[0]) {
+    logf("ikernel: crash with loaded tweaks: %s", loaded);
+    proc::note_tweak_culprit(loaded, false);
+  }
+}
+
+}  // namespace
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1137,6 +1285,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
+  identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
 }
 
@@ -1427,20 +1576,30 @@ void probes_arm();
 static bool has_decoder_abi() {
   uint64_t fingerprint = 14695981039346656037ull;
   for (uint8_t b : loader::g_cache.uuid) fingerprint = (fingerprint ^ b) * 1099511628211ull;
-  if (fingerprint != avc::kCacheFingerprint) return false;
-  for (uintptr_t pc : {avc::kRegistration, avc::kResolve, avc::kFactory, avc::kHevcFactory}) {
-    if (pc == avc::kFactory && !(avc::requested & avc::kAvc)) continue;
-    if (pc == avc::kHevcFactory && !(avc::requested & avc::kHevc)) continue;
-    memobj::Region r{};
-    constexpr int rx = PROT_READ | PROT_EXEC;
-    if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
+  for (const avc::Target& t : avc::kTargets) {
+    if (fingerprint != t.cache_fingerprint) continue;
+    if (t.mac ? (!avc::is_mac_service(g_exe_path) || !(avc::requested & avc::kAvc))
+              : strcmp(g_exe_path, avc::kService) != 0)
+      continue;
+    for (uintptr_t pc : {t.registration, t.resolve, t.factory, t.hevc_factory, t.create_session}) {
+      if (!pc) continue;
+      if (pc == t.factory && !(avc::requested & avc::kAvc)) continue;
+      if (pc == t.hevc_factory && !(avc::requested & avc::kHevc)) continue;
+      memobj::Region r{};
+      constexpr int rx = PROT_READ | PROT_EXEC;
+      if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
+    }
+    avc::active = t;
+    return true;
   }
-  return true;
+  return false;
 }
 
 void probes_enable(bool on) {
   if (g_decoder_registration) {
     avc::registered = 0;
+    avc::mac_reg_state = 0;
+    avc::active = {};
     g_decoder_registration = false;
     g_nprobes = 0;
   }
@@ -1449,10 +1608,11 @@ void probes_enable(bool on) {
   // The optional decoder uses the existing process-local probe for registration
   // only. An explicit debugger session takes precedence. Nothing is written to
   // the firmware, and the probe retires before the first frame is decoded.
-  if (avc::requested && !probes_configured() && !strcmp(g_exe_path, avc::kService) && has_decoder_abi()) {
+  if (avc::requested && !probes_configured() && avc::is_service(g_exe_path) && has_decoder_abi()) {
     g_decoder_registration = true;
     g_probes_on = false;
-    probe_add(avc::kRegistration, 32);
+    probe_add(avc::active.create_session ? avc::active.create_session : avc::active.registration,
+              avc::active.create_session ? 1 : 32);
     probes_arm();
   }
 }
