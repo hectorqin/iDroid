@@ -1880,6 +1880,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     uint8_t payload[24]{};
   };
   std::vector<HostCmsg> items;
+  bool have_tos = false;
 
   for (uint32_t at = 0; at + kDarwinCmsgHeader <= len;) {
     uint32_t clen;
@@ -1908,14 +1909,25 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
       ifidx = guest_ifindex_to_host(ifidx);
       memcpy(hc.payload, &ifidx, 4);
       items.push_back(hc);
-    } else if (level == IPPROTO_IP && (type == kDarwinIpTtl || type == kDarwinIpTos)) {
+    } else if (level == IPPROTO_IP && type == kDarwinIpTos) {
+      // XNU's ip_tos_from_control uses the first integer's low byte. A
+      // socket-wide option would also mark unrelated sends on this socket.
+      if (!have_tos && dlen == sizeof(int)) {
+        int val;
+        memcpy(&val, cdata, sizeof val);
+        val &= 0xff;
+        HostCmsg hc{IPPROTO_IP, IP_TOS, sizeof(int)};
+        memcpy(hc.payload, &val, sizeof val);
+        items.push_back(hc);
+        have_tos = true;
+      }
+    } else if (level == IPPROTO_IP && type == kDarwinIpTtl) {
       if (dlen != 1 && dlen != 4) return d::EINVAL_;
       int val = 0;
       if (dlen == 1) val = cdata[0];
       else memcpy(&val, cdata, 4);
-      if (type == kDarwinIpTtl ? (val <= 0 || val > 255) : (val < 0 || val > 255))
-        return d::EINVAL_;
-      HostCmsg hc{IPPROTO_IP, type == kDarwinIpTtl ? IP_TTL : IP_TOS, sizeof(int)};
+      if (val <= 0 || val > 255) return d::EINVAL_;
+      HostCmsg hc{IPPROTO_IP, IP_TTL, sizeof(int)};
       memcpy(hc.payload, &val, sizeof val);
       items.push_back(hc);
     } else if (level == IPPROTO_IPV6 &&
@@ -2731,6 +2743,15 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   // such as libuv use it to decide how those descriptors carry stdio.
   const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
   const bool route_type = type_query && net_route_fd(fd);
+  // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
+  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0.
+  if (get && domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+    int value = 0;
+    socklen_t size = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF, &value, &size) < 0)
+      return Sys::fail(d::err(errno));
+    return option_result(a, value);
+  }
   // Local sockets also have real send/receive deadlines and readable data.
   // Use the same Darwin timeval and SO_NREAD conversions as Internet sockets.
   const bool local_io = domain == AF_UNIX && level == 0xffff &&

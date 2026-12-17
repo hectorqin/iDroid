@@ -72,13 +72,17 @@ const Mount kMounts[] = {
 // macOS mounts: single writable APFS root "/" so firmlinked trees (/Users, /Library,
 // /private, /Applications) match statfs.f_mntonname and F_GETPATH_NOFIRMLINK without
 // split-volume firmlink mismatches; auxiliary volumes carry MNT_DONTBROWSE (0x100000).
-// Distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid).
+// Distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid). Every device
+// named here is one the IOKit registry publishes: a guest that resolves each mount's device
+// by its BSD Name (as it does when it scans the volumes) finds nothing for a device the
+// registry does not have. The OS cryptex is a directory of the Preboot volume, so its mount
+// names that volume's device, which fwprep publishes as disk0s1s3.
 const Mount kMacMounts[] = {
     {"/", "apfs", "/dev/disk0s1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
     {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
     {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002},
     {"/System/Volumes/Preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
-    {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
+    {"/System/Cryptexes/OS", "apfs", "/dev/disk0s1s3", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
 const Mount* active_mounts(int* count) {
@@ -209,17 +213,21 @@ uint32_t cmn_size(int bit) {
   return k[bit];
 }
 
-// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
-// with the guest's modes, extended attributes and (unless the caller is to own the copy)
-// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
-// copied. Returns a Darwin errno.
-int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
+// The trap stack has 248 KiB. A parent needs none of these buffers while
+// cloning its children, so even a nested bundle needs just one set.
+struct CloneScratch {
+  char target[path::kMax];
+  char data[1 << 16];
+  char names[4096], value[8192];
+};
+
+int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth) {
   struct stat st;
   if (lstat(src, &st) != 0) return d::err(errno);
   struct stat guest = st;
   d::apply_guest_mode(guest, src, -1, false);
   if (S_ISLNK(st.st_mode)) {
-    char target[path::kMax];
+    auto& target = scratch.target;
     ssize_t n = readlink(src, target, sizeof target - 1);
     if (n < 0) return d::err(errno);
     target[n] = 0;
@@ -229,13 +237,18 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     if (mkdir(dst, (st.st_mode & 07777) | 0700) != 0) return d::err(errno);
     DIR* dir = opendir(src);
     if (!dir) return d::err(errno);
+    const size_t slen = strlen(src), dlen = strlen(dst);
     int e = 0;
     while (dirent* de = readdir(dir)) {
       if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-      char s2[path::kMax], d2[path::kMax];
-      if (snprintf(s2, sizeof s2, "%s/%s", src, de->d_name) >= static_cast<int>(sizeof s2) ||
-          snprintf(d2, sizeof d2, "%s/%s", dst, de->d_name) >= static_cast<int>(sizeof d2)) { e = d::ENAMETOOLONG_; break; }
-      if ((e = clone_tree(s2, d2, own, depth + 1))) break;
+      const size_t n = strlen(de->d_name) + 1;
+      if (slen + 1 + n > path::kMax || dlen + 1 + n > path::kMax) { e = d::ENAMETOOLONG_; break; }
+      src[slen] = dst[dlen] = '/';
+      memcpy(src + slen + 1, de->d_name, n);
+      memcpy(dst + dlen + 1, de->d_name, n);
+      e = clone_entry(src, dst, own, scratch, depth + 1);
+      src[slen] = dst[dlen] = 0;  // Restore both parents for siblings and directory metadata.
+      if (e) break;
     }
     closedir(dir);
     if (e) return e;
@@ -280,7 +293,7 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
         if (k == 0) break;
         if (errno == EINTR) continue;
         // (not across these file systems, or not this kernel): by hand
-        char buf[1 << 16];
+        auto& buf = scratch.data;
         ssize_t r;
         while ((r = read(in, buf, sizeof buf)) > 0)
           if (write(out, buf, static_cast<size_t>(r)) != r) { e = d::err(errno); break; }
@@ -300,7 +313,8 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   }
   if (!S_ISLNK(st.st_mode)) {
     // The firmware's own attributes (not the ones the mode and owner are kept in).
-    char names[4096], value[8192];
+    auto& names = scratch.names;
+    auto& value = scratch.value;
     ssize_t n = llistxattr(src, names, sizeof names);
     for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
       if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
@@ -315,6 +329,15 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
   else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
   return 0;
+}
+
+// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
+// with the guest's modes, extended attributes and (unless the caller is to own the copy)
+// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
+// copied. Returns a Darwin errno. Keep the scratch space off unrelated fs_call paths.
+__attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[path::kMax], bool own) {
+  CloneScratch scratch;
+  return clone_entry(src, dst, own, scratch, 0);
 }
 
 uint32_t vnode_type(mode_t m) {
@@ -867,10 +890,11 @@ void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
 const char* mount_point(int32_t fsid);
 
 namespace {
+constexpr int kInodeWalkDepth = 8;
 bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, uint64_t ino,
                    char* out, size_t cap, int depth, int* budget,
                    const char* const* skip_roots, size_t n_skip) {
-  if (depth > 8 || *budget <= 0) return false;
+  if (depth > kInodeWalkDepth || *budget <= 0) return false;
   // One volume's tree only: an object number names a file within the volume it was given for,
   // and the same number names another file on another volume. A mount met below a root is
   // another volume's, and neither what is found in it nor what is kept from it may be named
@@ -917,7 +941,7 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
 }
 }  // namespace
 
-bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const char* stale) {
   // A caller names the volume with the fsid it was given, and only that volume's tree is
   // searched: an answer from another volume is a path to a different file that happens to
   // carry the same number, which is worse than no answer at all. A number that names no mount
@@ -926,6 +950,22 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   // with one of the mounts below.
   if (!out || cap == 0 || ino <= 2) return false;
   if (!mount_point(fsid)) return false;
+
+  // A rename can leave a valid object outside the fixed search roots or beyond their
+  // depth limit. Look only at its former siblings before the ordinary fallback. Copy
+  // the parent first: the caller may use the cached path as both the hint and output.
+  const char* slash = stale && stale[0] == '/' ? strrchr(stale, '/') : nullptr;
+  size_t len = slash ? static_cast<size_t>(slash - stale) : 0;
+  if (slash == stale && slash) len = 1;
+  if (len && len < path::kMax) {
+    char parent[path::kMax], host[path::kMax];
+    memcpy(parent, stale, len);
+    parent[len] = 0;
+    int budget = 4096;
+    if (path::resolve(parent, true, host) == 0 &&
+        find_inode_at(host, parent, fsid, ino, out, cap, kInodeWalkDepth, &budget, nullptr, 0))
+      return true;
+  }
 
   auto try_root = [&](const char* r, int start_depth, int* budget,
                       const char* const* skip, size_t n_skip) -> bool {
@@ -1507,17 +1547,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_shm_open: case B_shm_unlink: {
-      // POSIX shared memory objects: files shared by every process through the host
-      // file system.
+      // POSIX names share a boot directory, not a namespace, with private UDP
+      // listeners and other kernel objects. Open and unlink use the same prefix.
       const char* nm = gstr(a[0]);
-      char safe[256];
-      size_t k = 0;
-      for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
+      if (!nm) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (!*nm) { *out = Sys::fail(d::EINVAL_); return true; }
+      char safe[NAME_MAX + 1] = "shm-";
+      size_t k = strlen(safe);
+      for (const char* q = nm; *q; ++q) {
+        if (k == sizeof safe - 1) { *out = Sys::fail(d::ENAMETOOLONG_); return true; }
+        safe[k++] = *q == '/' ? '_' : *q;
+      }
       safe[k] = 0;
-      // A host directory outside the guest root: the guest cannot list or clean it.
       const char* hdir = path::shm_dir();
+      int len = snprintf(hp, sizeof hp, "%s/%s", hdir, safe);
+      if (len < 0 || static_cast<size_t>(len) >= sizeof hp) { *out = Sys::fail(d::ENAMETOOLONG_); return true; }
       mkdir(hdir, 0777);
-      snprintf(hp, sizeof hp, "%s/%s", hdir, safe);
       if (n == B_shm_unlink) { *out = host(unlink(hp)); return true; }
       *out = host(open(hp, d::open_flags_to_linux(static_cast<int>(a[1])) | O_CLOEXEC, static_cast<mode_t>(a[2])));
       return true;

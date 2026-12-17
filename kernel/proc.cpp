@@ -23,6 +23,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -896,11 +897,37 @@ bool is_early_shed_appex(const char* path) {
          bundle.find("Complication") != std::string_view::npos;
 }
 
+ShedLevels shed_levels(long total_kb) {
+  ShedLevels l{12, 12, 6};
+  if (total_kb <= 0) return l;
+  // Floors in bytes: with a MemTotal of 10 GB or more, 12% and 6% are already above them.
+  constexpr long kOndemandFloorKb = 1200L * 1024, kSevereFloorKb = 600L * 1024;
+  l.ondemand_pct = std::max(l.ondemand_pct, (kOndemandFloorKb * 100 + total_kb - 1) / total_kb);
+  // Kept under the interactive level, so a helper of the page in use goes after Share.appex.
+  l.severe_pct = std::min(l.interactive_pct - 1,
+                          std::max(l.severe_pct, (kSevereFloorKb * 100 + total_kb - 1) / total_kb));
+  return l;
+}
+
+int shed_tier(const char* path, long pct, const ShedLevels& levels) {
+  if (!path) return -1;
+  const std::string_view gp(path);
+  if (gp.find(".appex/") != std::string_view::npos) {
+    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
+    if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
+    return pct < levels.interactive_pct ? 0 : -1;
+  }
+  if (pct < levels.severe_pct && !is_protected_daemon(path) && gp.find(".app/") == std::string_view::npos &&
+      (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
+    return 1;  // a non-core system daemon binary, never an app or protected daemon
+  return -1;
+}
+
 bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                        int tier0_appex_count) {
   if (total_kb <= 0) return false;
   long pct = avail_kb * 100 / total_kb;
-  if (pct < 12) return true;
+  if (pct < shed_levels(total_kb).ondemand_pct) return true;
   if (pct >= 35 || tier0_appex_count <= 16) return false;
   long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
                           ? (swap_total_kb - swap_free_kb)
@@ -945,10 +972,11 @@ void shed_under_pressure() {
   // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
   // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
   // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
-  // strictly gated on severe (pct < 6).
-  const bool low_mem = pct < 12;
+  // strictly gated on severe (pct < 6). With less host memory shed_levels() sheds the
+  // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
+  const ShedLevels levels = shed_levels(total_kb);
   int early_appex = 0;
-  if (!low_mem && pct < 35) {
+  if (pct >= levels.ondemand_pct && pct < 35) {
     shm::Hold h(g->lock);
     for (const auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
@@ -958,7 +986,7 @@ void shed_under_pressure() {
   const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
   if (!shed_tier0) return;
-  const bool severe = pct < 6;
+  const bool severe = pct < levels.severe_pct;
 
   struct Victim {
     int32_t pid;
@@ -972,23 +1000,8 @@ void shed_under_pressure() {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const std::string_view gp(p.path);
-      int tier;
-      if (gp.find(".appex/") != std::string_view::npos) {
-        if (is_webkit_helper(gp)) {
-          if (!severe) continue;
-          tier = 1;  // active WebKit helper: only shed under severe memory pressure
-        } else if (low_mem || is_early_shed_appex(p.path)) {
-          tier = 0;  // on-demand extension: shed first, restarted when asked again
-        } else {
-          continue;  // interactive extension (e.g. Share.appex, Folder.appex): spare above 12%
-        }
-      } else if (severe && !is_protected_daemon(p.path) &&
-               gp.find(".app/") == std::string_view::npos &&
-               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
-        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
-      else
-        continue;
+      const int tier = shed_tier(p.path, pct, levels);
+      if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;

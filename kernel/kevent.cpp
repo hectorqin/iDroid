@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -770,12 +771,13 @@ void proc_check(int i) {
   bool exited;
   int32_t status;
   uint32_t notes = 0;
-  if (!proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status)) {
+  if (proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status)) {
+    if (execs != k.p_execs) { notes |= NOTE_EXEC; k.p_execs = execs; }
+    if (forks != k.p_forks) { notes |= NOTE_FORK; k.p_forks = forks; }
+  } else {
     exited = true;  // reaped meanwhile
     status = k.p_status;
   }
-  if (execs != k.p_execs) { notes |= NOTE_EXEC; k.p_execs = execs; }
-  if (forks != k.p_forks) { notes |= NOTE_FORK; k.p_forks = forks; }
   if (exited && !(k.p_pending & NOTE_EXIT) && !(k.kev.flags & EV_EOF)) { notes |= NOTE_EXIT; k.p_status = status; }
   notes &= (k.kev.fflags | NOTE_EXIT);  // exit is always reported
   if (!notes) return;
@@ -1191,6 +1193,21 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_READ:
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
+      // Readiness looked at again at delivery, as XNU's filters do (filt_soread): the
+      // activation is from an epoll wakeup that another thread may have consumed since
+      // (libinfo's shared mDNSResponder connection read by a sibling search thread, then
+      // DNSServiceProcessResult blocked in read until the daemon's 30 s timeout).
+      struct pollfd pf{fd, static_cast<short>(k.kev.filter == EVFILT_READ ? (POLLIN | POLLRDHUP) : POLLOUT), 0};
+      int polled;
+      do polled = poll(&pf, 1, 0);
+      while (polled < 0 && errno == EINTR);
+      // Anything else that fails the poll itself (EFAULT, ENOMEM) says nothing about the fd:
+      // delivered as before, on the epoll wakeup that activated it.
+      if (polled == 0) {
+        k.active = false;
+        epoll_arm(i);  // not delivered: still enabled, waits for the next readiness
+        return false;
+      }
       int avail = 0;
       if (k.kev.filter == EVFILT_READ) {
         if (ioctl(fd, FIONREAD, &avail) != 0) {
@@ -1332,34 +1349,51 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
             int manager = -1) {
   int cands[128];
   int nc = 0;
-  for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
-    int i = cur - 1;
-    Knote& k = g_knotes[i];
-    if (!k.enabled || !k.active || k.busy) continue;
-    if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
-    cands[nc++] = i;
-  }
   int n = 0;
-  for (int ci = 0; ci < nc && n < max; ++ci) {
-    int i = cands[ci];
-    Knote& k = g_knotes[i];
-    if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
-    if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
-    // Busy while produced: produce may drop g_lock (to receive a message), and the knote
-    // must not be delivered twice or deleted under it.
-    k.busy = true;
-    bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
-    g_knotes[i].busy = false;
-    if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
-    if (g_knotes[i].used && g_knotes[i].dying) {
-      drop(i);
-      try_reclaim_closed_kq(kq);
+  // A full batch can deliver nothing: descriptors drained since they became readable (produce
+  // looks again), a port found empty, a process watch with no notes, a stale workloop thread
+  // request. The knotes after it may still be ready, and their wakeup is already spent, so
+  // the scan goes on while a batch empties itself. A pass counts the candidates it took out
+  // of the scan (no longer active, enabled or there); the next batch starts past them. One
+  // that stays active undelivered (a port that a message reached meanwhile, a workloop
+  // request held by a foreign drain owner) is no progress, so a batch of those alone stops
+  // the loop: each further pass has taken knotes out, which only a new activation, from
+  // another thread while produce dropped g_lock, puts back.
+  bool again;
+  do {
+    nc = 0;
+    for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
+      int i = cur - 1;
+      Knote& k = g_knotes[i];
+      if (!k.enabled || !k.active || k.busy) continue;
+      if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+      cands[nc++] = i;
     }
-    if (g_busy_waiters > 0) {
-      g_busy_seq.fetch_add(1, std::memory_order_release);
-      queue_wake(&g_busy_seq, true);
+    int progress = 0;
+    for (int ci = 0; ci < nc && n < max; ++ci) {
+      int i = cands[ci];
+      Knote& k = g_knotes[i];
+      if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
+      if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+      // Busy while produced: produce may drop g_lock (to receive a message), and the knote
+      // must not be delivered twice or deleted under it.
+      k.busy = true;
+      bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
+      g_knotes[i].busy = false;
+      if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
+      else if (!g_knotes[i].used || g_knotes[i].dying || !g_knotes[i].enabled || !g_knotes[i].active)
+        ++progress;
+      if (g_knotes[i].used && g_knotes[i].dying) {
+        drop(i);
+        try_reclaim_closed_kq(kq);
+      }
+      if (g_busy_waiters > 0) {
+        g_busy_seq.fetch_add(1, std::memory_order_release);
+        queue_wake(&g_busy_seq, true);
+      }
     }
-  }
+    again = n == 0 && nc == 128 && progress > 0;
+  } while (again);
   return n;
 }
 
@@ -2215,12 +2249,16 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         is_closed = true;
       } else {
         int max = nevents < 64 ? nevents : 64;
+        // The wait's sequence is taken before collecting: produce can drop g_lock (a Mach
+        // lookup), and a knote activated meanwhile may be one this pass has already looked
+        // at (a drained descriptor, armed again) or not taken; its activation then ends
+        // the wait at once and the queue is looked at again.
+        seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
         n = collect(kq, evs, max, data_top ? &data_top : nullptr, data_bottom, flags & KEVENT_FLAG_STACK_DATA);
         if (n == 0) {
           if (g_kqs[kq].fd == -2) {
             is_closed = true;
           } else if (timeout_ns != 0) {
-            seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
             g_kqs[kq].waiters.fetch_add(1, std::memory_order_relaxed);
             will_wait = true;
           }
