@@ -410,11 +410,14 @@ public final class SettingsActivity extends Activity {
                 FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
                 R.string.settings_download_connections_help,
                 v -> FirmwareConnectionChooser.show(this, ui, this::render));
-        if (Device.current(this) == Device.PHONE && SileoBootstrap.available(
-                new java.io.File(getApplicationInfo().sourceDir), new java.io.File(Kernel.home(this), "root"))) {
+        if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             String key = SileoBootstrap.ENABLED + Device.current(this).model;
-            boolean sileoOn = prefs.getBoolean(key, false);
+            java.io.File home = Kernel.home(this);
+            // Neither is in the APK: the setting is on once they are installed or downloaded.
+            boolean sileoThere = SileoBootstrap.isInstalled(new java.io.File(home, "root"))
+                    || SileoDownload.ready(SileoDownload.dir(home));
+            boolean sileoOn = sileoThere && prefs.getBoolean(key, false);
             String tweaksKey = SileoBootstrap.TWEAKS_ENABLED + Device.current(this).model;
             boolean tweaksOn = sileoOn && prefs.getBoolean(tweaksKey, false);
             LinearLayout jbGroup = group(null);
@@ -432,8 +435,12 @@ public final class SettingsActivity extends Activity {
                                 .setMessage(R.string.settings_sileo_warning)
                                 .setNegativeButton(android.R.string.cancel, null)
                                 .setPositiveButton(R.string.settings_sileo_enable, (dialog, which) -> {
-                                    prefs.edit().putBoolean(key, true).apply();
-                                    render();
+                                    if (sileoThere) {
+                                        prefs.edit().putBoolean(key, true).apply();
+                                        render();
+                                    } else {
+                                        downloadSileo(home, prefs, key);
+                                    }
                                 }).show();
                     });
             if (sileoOn) {
@@ -462,6 +469,50 @@ public final class SettingsActivity extends Activity {
         if (installed)
             row(group(null), getString(R.string.settings_delete_system), getString(R.string.settings_delete_system_detail),
                     v -> deleteSystem());
+    }
+
+    /** Fetches the bootstrap and Sileo from their projects; the setting goes on when both are there. */
+    private void downloadSileo(java.io.File home, android.content.SharedPreferences prefs, String key) {
+        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        android.app.AlertDialog progress = Dialogs.builder(this)
+                .setTitle(R.string.settings_sileo)
+                .setMessage(getString(R.string.settings_sileo_downloading, 0))
+                .setCancelable(false)
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelled.set(true))
+                .show();
+        java.io.File fwprep = new java.io.File(getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        String agent = "iDroid/" + UpdateCheck.currentVersion(this);
+        new Thread(() -> {
+            String error = null;
+            try {
+                int[] shown = {0};
+                SileoDownload.fetch(SileoDownload.items(fwprep), SileoDownload.dir(home),
+                        SileoDownload.https(agent), (done, total) -> {
+                            int percent = (int) (done * 100 / total);
+                            if (percent == shown[0]) return;
+                            shown[0] = percent;
+                            runOnUiThread(() -> progress.setMessage(
+                                    getString(R.string.settings_sileo_downloading, percent)));
+                        }, cancelled);
+            } catch (java.io.IOException e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            String failure = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                progress.dismiss();
+                if (failure == null) {
+                    prefs.edit().putBoolean(key, true).apply();
+                    render();
+                } else if (!cancelled.get()) {
+                    Dialogs.builder(this)
+                            .setTitle(R.string.settings_sileo)
+                            .setMessage(getString(R.string.settings_sileo_download_failed, failure))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                }
+            });
+        }, "sileo-download").start();
     }
 
     private void display() {
@@ -1145,6 +1196,8 @@ public final class SettingsActivity extends Activity {
     private void macDesktop() {
         title.setText(R.string.mac_desktop_title);
         MacDesktop.Config cfg = MacDesktopPrefs.load(this);
+        java.util.Set<MacDesktop.VideoCodec> availableCodecs = cfg.mode.usesScrcpy()
+                ? MacDesktopPrefs.availableVideoCodecs() : java.util.Collections.emptySet();
         int[] dm = currentTargetDisplayMetrics();
         Display ext = MacExternalDisplay.pickDisplay(this);
         lastMacDisplayDesc = describeDisplay(ext);
@@ -1248,7 +1301,7 @@ public final class SettingsActivity extends Activity {
         launchCard.addView(launchBody);
 
         if (cfg.mode.usesScrcpy()) {
-            String cmd = MacDesktop.buildCommand(cfg, dm[0], dm[1], dm[2], Build.VERSION.SDK_INT);
+            String cmd = MacDesktop.buildCommand(cfg, dm[0], dm[1], dm[2], Build.VERSION.SDK_INT, availableCodecs);
             codeBlockWithOs(launchBody, getString(R.string.mac_desktop_launch_cmd_label),
                     cfg.hostOs, cmd, cfg);
             TextView tip = ui.label(launchBody,
@@ -1283,6 +1336,21 @@ public final class SettingsActivity extends Activity {
                 presetDetail(cfg, dm[0], dm[1], dm[2]), v -> chooseDesktopPreset(cfg));
         row(opts, getString(R.string.mac_desktop_mode),
                 modeLabel(cfg.mode), v -> chooseDesktopMode(cfg));
+        if (cfg.mode.usesScrcpy()) {
+            row(opts, getString(R.string.mac_desktop_video_codec),
+                    videoCodecLabel(cfg.videoCodec, availableCodecs),
+                    v -> chooseDesktopVideoCodec(cfg, availableCodecs));
+            row(opts, getString(R.string.mac_desktop_video_bitrate),
+                    videoBitRateLabel(cfg.videoBitRate), v -> chooseDesktopVideoBitRate(cfg));
+            ui.switchRow(opts, getString(R.string.mac_desktop_full_range_color),
+                    getString(cfg.fullRangeColor ? R.string.mac_desktop_full_range_color_on
+                            : R.string.mac_desktop_full_range_color_off),
+                    cfg.fullRangeColor, (button, checked) -> {
+                        cfg.fullRangeColor = checked;
+                        MacDesktopPrefs.save(this, cfg);
+                        button.post(this::render);
+                    });
+        }
         boolean swapAltCmd = MacDesktopPrefs.swapAltCmd(this);
         ui.switchRow(opts, getString(R.string.mac_desktop_swap_alt_cmd),
                 getString(swapAltCmd ? R.string.mac_desktop_swap_alt_cmd_on : R.string.mac_desktop_swap_alt_cmd_off),
@@ -1477,6 +1545,48 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private String videoCodecLabel(MacDesktop.VideoCodec codec, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec c = MacDesktop.VideoCodec.resolve(codec, availableCodecs);
+        switch (c) {
+            case H265: return getString(R.string.mac_desktop_video_codec_h265);
+            case H264: return getString(R.string.mac_desktop_video_codec_h264);
+            case AV1: return getString(R.string.mac_desktop_video_codec_av1);
+            default: return c.name();
+        }
+    }
+
+    private String videoCodecDetail(MacDesktop.VideoCodec codec, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec c = MacDesktop.VideoCodec.resolve(codec, availableCodecs);
+        switch (c) {
+            case H265: return getString(R.string.mac_desktop_video_codec_h265_desc);
+            case H264: return getString(R.string.mac_desktop_video_codec_h264_desc);
+            case AV1: return getString(R.string.mac_desktop_video_codec_av1_desc);
+            default: return "";
+        }
+    }
+
+    private String videoBitRateLabel(MacDesktop.VideoBitRate bitRate) {
+        MacDesktop.VideoBitRate r = bitRate != null ? bitRate : MacDesktop.VideoBitRate.defaultBitRate();
+        switch (r) {
+            case M24: return getString(R.string.mac_desktop_video_bitrate_24);
+            case M40: return getString(R.string.mac_desktop_video_bitrate_40);
+            case M60: return getString(R.string.mac_desktop_video_bitrate_60);
+            case M80: return getString(R.string.mac_desktop_video_bitrate_80);
+            default: return r.flagValue;
+        }
+    }
+
+    private String videoBitRateDetail(MacDesktop.VideoBitRate bitRate) {
+        MacDesktop.VideoBitRate r = bitRate != null ? bitRate : MacDesktop.VideoBitRate.defaultBitRate();
+        switch (r) {
+            case M24: return getString(R.string.mac_desktop_video_bitrate_24_desc);
+            case M40: return getString(R.string.mac_desktop_video_bitrate_40_desc);
+            case M60: return getString(R.string.mac_desktop_video_bitrate_60_desc);
+            case M80: return getString(R.string.mac_desktop_video_bitrate_80_desc);
+            default: return "";
+        }
+    }
+
     private void chooseDesktopPreset(MacDesktop.Config cfg) {
         MacDesktop.Preset[] presets = MacDesktop.Preset.values();
         String[] labels = new String[presets.length];
@@ -1568,6 +1678,38 @@ public final class SettingsActivity extends Activity {
         }
         ui.choose(getString(R.string.mac_desktop_mode), labels, checked, which -> {
             cfg.mode = modes[which];
+            MacDesktopPrefs.save(this, cfg);
+            render();
+        });
+    }
+
+    private void chooseDesktopVideoCodec(MacDesktop.Config cfg, java.util.Set<MacDesktop.VideoCodec> availableCodecs) {
+        MacDesktop.VideoCodec[] codecs = MacDesktop.VideoCodec.supportedCodecs(availableCodecs);
+        MacDesktop.VideoCodec current = MacDesktop.VideoCodec.resolve(cfg.videoCodec, availableCodecs);
+        String[] labels = new String[codecs.length];
+        int checked = 0;
+        for (int i = 0; i < codecs.length; i++) {
+            if (codecs[i] == current) checked = i;
+            labels[i] = videoCodecLabel(codecs[i], availableCodecs) + " — "
+                    + videoCodecDetail(codecs[i], availableCodecs);
+        }
+        ui.choose(getString(R.string.mac_desktop_video_codec), labels, checked, which -> {
+            cfg.videoCodec = codecs[which];
+            MacDesktopPrefs.save(this, cfg);
+            render();
+        });
+    }
+
+    private void chooseDesktopVideoBitRate(MacDesktop.Config cfg) {
+        MacDesktop.VideoBitRate[] rates = MacDesktop.VideoBitRate.values();
+        String[] labels = new String[rates.length];
+        int checked = 0;
+        for (int i = 0; i < rates.length; i++) {
+            if (rates[i] == cfg.videoBitRate) checked = i;
+            labels[i] = videoBitRateLabel(rates[i]) + " — " + videoBitRateDetail(rates[i]);
+        }
+        ui.choose(getString(R.string.mac_desktop_video_bitrate), labels, checked, which -> {
+            cfg.videoBitRate = rates[which];
             MacDesktopPrefs.save(this, cfg);
             render();
         });
