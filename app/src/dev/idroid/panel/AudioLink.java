@@ -124,7 +124,7 @@ final class AudioLink {
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(preferredOutput == null && !systemAudioEffects())
+                .setPerformanceMode(preferredOutput == null && !systemAudioEffects()
                         ? AudioTrack.PERFORMANCE_MODE_LOW_LATENCY : AudioTrack.PERFORMANCE_MODE_NONE)
                 .build();
         routingTrack = track;
