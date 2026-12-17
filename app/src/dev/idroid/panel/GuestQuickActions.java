@@ -101,11 +101,15 @@ final class GuestQuickActions {
         int fill = tint == R.color.quick_navigation ? R.color.quick_navigation_tile
                 : tint == R.color.quick_restart ? R.color.quick_restart_tile
                 : tint == R.color.quick_shutdown ? R.color.quick_shutdown_tile : R.color.quick_tile;
-        GradientDrawable tile = new GradientDrawable();
-        tile.setColor(activity.getColor(fill));
+        GradientDrawable tile = fill == R.color.quick_tile
+                ? new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{
+                        activity.getColor(R.color.quick_tile_top), activity.getColor(R.color.quick_tile_bottom)})
+                : new GradientDrawable();
+        if (fill != R.color.quick_tile) tile.setColor(activity.getColor(fill));
         tile.setCornerRadius(dp(16));
-        tile.setStroke(Math.max(1, dp(1)), (activity.getColor(tint) & 0x00ffffff)
-                | (fill == R.color.quick_tile ? 0x0f000000 : 0x26000000));
+        tile.setStroke(Math.max(1, dp(1)), fill == R.color.quick_tile
+                ? activity.getColor(R.color.quick_tile_stroke)
+                : (activity.getColor(tint) & 0x00ffffff) | 0x26000000);
         return new RippleDrawable(ColorStateList.valueOf(activity.getColor(R.color.quick_ripple)), tile, null);
     }
 

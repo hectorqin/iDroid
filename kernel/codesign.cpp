@@ -42,9 +42,11 @@ FileId file_id(const struct stat& st) {
           static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec};
 }
 
+constexpr size_t kGuestPathCap = 1024;  // Darwin MAXPATHLEN (guest paths only; matches g_exe_path)
+
 struct Sig : codesign_parse::ParsedSig {
   uint32_t hash;
-  char path[path::kMax];
+  char path[kGuestPathCap];
   FileId file;  // zero: nothing at the path
 };
 
@@ -88,18 +90,18 @@ int open_image(const proc::ExecImage& img, const FileId& want) {
 Sig* find(uint32_t h, const char* guest_path, const FileId& file) {
   for (int i = 0; i < g_count; ++i) {
     Sig& c = g_cache[i];
-    if (c.hash == h && c.file == file && strcmp(c.path, guest_path) == 0) return &c;
+    if (c.path[0] && c.hash == h && c.file == file && strcmp(c.path, guest_path) == 0) return &c;
   }
   return nullptr;
 }
 
 // The signature of the executable at guest_path, or, given img, of the file a process
 // started from it runs (which may since have been replaced at that path).
-const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
+Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
   const uint32_t h = path_hash(guest_path);
   const FileId ran = img ? FileId{img->dev, img->ino, img->size, img->mtime_ns} : FileId{};
   if (ran.ino)
-    if (const Sig* c = find(h, guest_path, ran)) return c;
+    if (Sig* c = find(h, guest_path, ran)) return c;
   char hp[path::kMax];
   const bool resolved = path::resolve(guest_path, true, hp) == 0;
   struct stat st;
@@ -114,7 +116,7 @@ const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) 
            guest_path, img->host_pid);
   }
   if (fd < 0) {
-    if (const Sig* c = find(h, guest_path, now)) return c;
+    if (Sig* c = find(h, guest_path, now)) return c;
     if (resolved) fd = open(hp, O_RDONLY | O_CLOEXEC);
     if (fd >= 0 && fstat(fd, &st) == 0) now = file_id(st);
   }
@@ -124,10 +126,11 @@ const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) 
   codesign_parse::free_parsed_sig(&s);
   s = {};
   s.hash = h;
-  snprintf(s.path, sizeof s.path, "%s", guest_path);
+  const size_t path_len = strlen(guest_path);
+  if (path_len < sizeof s.path) memcpy(s.path, guest_path, path_len + 1);
   s.file = now;
   if (fd >= 0) {
-    codesign_parse::parse_macho_signature(fd, &s);
+    codesign_parse::parse_macho_signature(fd, &s, /*eager_cdhash=*/false);
     close(fd);
   }
   return &s;
@@ -210,8 +213,8 @@ Sys csops(Ctx&, const uint64_t* a) {
     case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::ERANGE_);
       std::lock_guard<std::mutex> lock(g_sig_mu);
-      const Sig* s = sig_of(gpath, &img);
-      if (s->has_cdhash) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
+      Sig* s = sig_of(gpath, &img);
+      if (codesign_parse::ensure_cdhash(s)) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
       else memset(reinterpret_cast<void*>(uaddr), 0, 20);
       return Sys::ok();
     }
