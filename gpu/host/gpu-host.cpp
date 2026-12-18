@@ -98,6 +98,7 @@
 
 #include "gpu_link.h"
 
+#include "display_events.hpp"
 #include "display_out.hpp"
 #include "frame_hint.hpp"
 #include "frame_trace.hpp"
@@ -127,19 +128,29 @@ void on_signal(int) {
   int fd = open("/proc/thread-self/comm", O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
     ssize_t n = read(fd, name, sizeof name - 1);
-    if (n > 0) name[n - 1] = 0;
+    if (n > 0) {
+      name[n] = 0;
+      if (name[n - 1] == '\n') name[n - 1] = 0;
+    }
     close(fd);
   }
   int at = snprintf(line, sizeof line, "gpu-host: thread %d (%s):\n", static_cast<int>(syscall(SYS_gettid)), name);
+  if (at < 0) at = 0;
+  else if (at >= static_cast<int>(sizeof line)) at = static_cast<int>(sizeof line) - 1;
   for (int i = 2; i < f.n && at < static_cast<int>(sizeof line) - 200; ++i) {
     Dl_info info{};
+    int wrote = 0;
     if (dladdr(reinterpret_cast<void*>(f.pc[i]), &info) && info.dli_fname) {
       const char* base = strrchr(info.dli_fname, '/');
-      at += snprintf(line + at, sizeof line - at, "  %s+%#lx %s\n", base ? base + 1 : info.dli_fname,
-                     static_cast<unsigned long>(f.pc[i] - reinterpret_cast<uintptr_t>(info.dli_fbase)),
-                     info.dli_sname ? info.dli_sname : "");
+      wrote = snprintf(line + at, sizeof line - at, "  %s+%#lx %s\n", base ? base + 1 : info.dli_fname,
+                       static_cast<unsigned long>(f.pc[i] - reinterpret_cast<uintptr_t>(info.dli_fbase)),
+                       info.dli_sname ? info.dli_sname : "");
     } else {
-      at += snprintf(line + at, sizeof line - at, "  %#lx\n", static_cast<unsigned long>(f.pc[i]));
+      wrote = snprintf(line + at, sizeof line - at, "  %#lx\n", static_cast<unsigned long>(f.pc[i]));
+    }
+    if (wrote > 0) {
+      const int cap = static_cast<int>(sizeof line) - 1;
+      at = (wrote >= cap - at) ? cap : at + wrote;
     }
   }
   (void)!write(2, line, at);
@@ -346,12 +357,7 @@ struct SurfaceBlock {
 
 // A shared event's port, by its name: what the kext keeps of one (RgfxPortName), and the
 // display's event made of it.
-struct EventPort {
-  bool exporting = false;
-  bool exported = false;
-  uint64_t display_obj = 0;  // the display's own event of the name, 0 while it has none
-  uint64_t value = 0;        // the event's value as the display's listen queue told it
-};
+
 
 // A guest process's client: its context, its blocks and its queues.
 struct Client {
@@ -648,6 +654,7 @@ class Host {
             frame.emplace(say, record_now_ns, "swap", static_cast<uint32_t>(rq.in[0]), rq.in[1],
                           rq.in[3], rq.in[4], rq.in[6], rq.in[7]);
           rp.scalars_out = 1;
+          const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
           const auto result = gpulink::run_swap(
               [&] {
                 const bool ok = display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now) == kIOReturnSuccess;
@@ -656,7 +663,7 @@ class Host {
               },
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
-                const bool ok = present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2],
+                const bool ok = present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch,
                                         frame ? &*frame : nullptr) == kIOReturnSuccess;
                 if (frame) frame->mark(FrameTrace::Returned);
                 return ok;
@@ -683,7 +690,8 @@ class Host {
           }
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
-                              rq.scalars_in > 2 ? rq.in[2] : 0, frame ? &*frame : nullptr);
+                              rq.scalars_in > 2 ? rq.in[2] : 0, hide_epoch_.load(std::memory_order_relaxed),
+                              frame ? &*frame : nullptr);
           if (frame) {
             frame->mark(FrameTrace::Returned);
             frame->finish(static_cast<uint32_t>(rp.result));
@@ -1146,6 +1154,19 @@ class Host {
     const uint64_t at = display_complete_.load();
     if (!at) return;
     volatile uint8_t* ring = region_ + at;
+    std::array<RgfxEventSignalled, 64> signals;
+    size_t count = 0;
+    auto flush_signals = [&] {
+      if (!count) return;
+      bool advanced = false;
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        for (size_t i = 0; i < count; ++i)
+          if (display_events_.advance(signals[i].obj_id, signals[i].value)) advanced = true;
+      }
+      count = 0;
+      if (advanced) events_changed_.notify_all();
+    };
     for (;;) {
       const uint64_t produced = load64(ring + kProducer);
       while (display_consumed_ != produced) {
@@ -1153,6 +1174,7 @@ class Host {
         uint32_t words[2];
         memcpy(words, const_cast<uint8_t*>(rec), sizeof words);
         if (words[1] < 8 || words[1] % 8 || words[1] > kDisplayRing - display_consumed_ % kDisplayRing) {
+          flush_signals();  // the valid prefix has already been consumed
           say("a broken record on the display's ring (type %u, size %u)", words[0], words[1]);
           display_complete_.store(0);
           return;
@@ -1160,19 +1182,12 @@ class Host {
         RgfxEventSignalled s = {};
         if (words[0] == RGFX_EVT_EVENT_SIGNALLED && words[1] >= sizeof s)
           memcpy(&s, const_cast<uint8_t*>(rec), sizeof s);
+        if (s.obj_id) signals[count++] = s;  // snapshot before publishing reusable ring space
         display_consumed_ += words[1];
         store64(ring + kConsumer, display_consumed_);
-        if (!s.obj_id) continue;
-        std::lock_guard<std::mutex> hold(lock_);
-        bool advanced = false;
-        for (auto& [name, e] : events_) {
-          if (e.display_obj == s.obj_id && e.value < s.value) {
-            e.value = s.value;
-            advanced = true;
-          }
-        }
-        if (advanced) events_changed_.notify_all();
+        if (count == signals.size()) flush_signals();
       }
+      flush_signals();  // wake dependents before arming or taking another producer snapshot
       store32(ring + kArmed, 1);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (load64(ring + kProducer) == display_consumed_) break;
@@ -2408,16 +2423,21 @@ class Host {
 
   // No process holds the port: its name goes, and the display's event of it.
   void event_unname(uint64_t name) {
-    std::lock_guard<std::mutex> display(display_lock_);
     EventPort e;
     {
       std::lock_guard<std::mutex> hold(lock_);
       auto it = events_.find(name);
       if (it == events_.end()) return;
       e = it->second;
+      display_events_.unlink(it->second);
       events_.erase(it);
       events_changed_.notify_all();
     }
+    if (!e.display_obj && !e.exported && !e.exporting) return;
+    // Invalidate the host port and wake its waiters before waiting for an
+    // unrelated display operation. Its device object still lives until this
+    // lock orders the destroy after any signal already being published.
+    std::lock_guard<std::mutex> display(display_lock_);
     if (e.display_obj) {
       RgfxObjectDestroy destroy = {};
       destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -3404,6 +3424,12 @@ class Host {
   // The display's event of the port `name` names, made at the first ask: 0 where the port
   // names no event.
   uint64_t display_event(uint64_t name) {
+    // Reject host-only names without waiting for an unrelated device post.
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.exported) return 0;
+    }
     std::lock_guard<std::mutex> display(display_lock_);
     {
       std::lock_guard<std::mutex> hold(lock_);
@@ -3416,7 +3442,9 @@ class Host {
     {
       // Known before the device has it, so no value of it comes unknown.
       std::lock_guard<std::mutex> hold(lock_);
-      events_[name].display_obj = obj;
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.exported) return 0;
+      display_events_.link(it->second, obj);
     }
     std::vector<uint8_t> reply;
     post(bytes_of(rgfxSharedEventImportMessage(obj, name, display_queue_)), RGFX_EVT_SHARED_EVENT_VALUE,
@@ -3424,13 +3452,15 @@ class Host {
     RgfxSharedEventValue answer = {};
     if (reply.size() >= sizeof answer) memcpy(&answer, reply.data(), sizeof answer);
     std::lock_guard<std::mutex> hold(lock_);
-    EventPort& e = events_[name];
+    auto it = events_.find(name);
+    if (it == events_.end() || it->second.display_obj != obj) return 0;
+    EventPort& e = it->second;
     if (reply.size() < sizeof answer || answer.status != RGFX_STATUS_OK) {
       say("the display: no event of port %llu (status %u)", (unsigned long long)name, answer.status);
-      e.display_obj = 0;
+      display_events_.unlink(e);
       return 0;
     }
-    if (e.value < answer.value) e.value = answer.value;
+    e.imported(answer.value);
     VERBOSE("the display: event %#llx of port %llu, at %llu", (unsigned long long)obj,
             (unsigned long long)name, (unsigned long long)answer.value);
     return obj;
@@ -3438,11 +3468,17 @@ class Host {
 
   int32_t display_wait(int fd, const PeerWatcher::Watch* peer, uint64_t name, uint64_t value,
                        uint64_t timeout_ms, uint64_t* now) {
-    if (!display_event(name)) return kIOReturnNotReady;
+    // An unrelated import can hold display_lock_ across a control-ring reply.
+    // Once imported, both the value and the port's lifetime are covered by lock_.
+    std::unique_lock<std::mutex> hold(lock_);
+    if (auto it = events_.find(name); it == events_.end() || !it->second.display_ready) {
+      hold.unlock();  // display_event takes display_lock_ before lock_
+      if (!display_event(name)) return kIOReturnNotReady;
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     constexpr auto kEventPeerCheck = std::chrono::milliseconds(200);
     auto next_check = std::chrono::steady_clock::now() + kEventPeerCheck;
-    std::unique_lock<std::mutex> hold(lock_);
+    if (!hold.owns_lock()) hold.lock();
     for (;;) {
       auto it = events_.find(name);
       if (it == events_.end()) return kIOReturnAborted;
@@ -3467,8 +3503,26 @@ class Host {
   }
 
   int32_t display_signal(uint64_t name, uint64_t value) {
-    const uint64_t obj = display_event(name);
+    uint64_t obj = 0;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.exported) return kIOReturnNotReady;
+      // A ready import needs no second display-lock round trip. The snapshot
+      // still has to pass the lifetime check below before anything is posted.
+      if (it->second.display_ready) obj = it->second.display_obj;
+    }
+    if (!obj) obj = display_event(name);
     if (!obj) return kIOReturnNotReady;
+    // The port can be unnamed after the lookup releases display_lock_. Keep its
+    // imported object alive until the set is posted, in the same order as destroy.
+    std::lock_guard<std::mutex> display(display_lock_);
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = events_.find(name);
+      if (it == events_.end() || !it->second.display_ready || it->second.display_obj != obj)
+        return kIOReturnNotReady;
+    }
     RgfxSharedEventSetValue set = {};
     set.header.type = RGFX_CMD_SHARED_EVENT_SET_VALUE;
     set.obj_id = obj;
@@ -3496,13 +3550,17 @@ class Host {
   // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
   // swap-to-picture statistics).
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns,
-                  FrameTrace* frame = nullptr) {
+                  uint64_t epoch, FrameTrace* frame = nullptr) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0) {
-      // None: the app's layer hides too, so the panel link's pictures show under it.
+      // A replacement connection may hide while an older swap waits on its producer.
+      std::lock_guard<std::mutex> hold(present_lock_);
+      PresentStage stage(frame);
+      stage.locked();
+      hide_epoch_.fetch_add(1, std::memory_order_relaxed);
       display_out_->hide();
-      present_none(nullptr, 0, frame);
+      if (shown_surface_) stage.posted(post_present(0));
       return kIOReturnSuccess;
     }
     if (!display_out_->showing()) {
@@ -3522,7 +3580,8 @@ class Host {
     std::unique_lock<std::mutex> hold(present_lock_);
     PresentStage stage(frame);
     stage.locked();
-    if (surface == refused_surface_) return kIOReturnUnsupported;
+    if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
+      return kIOReturnUnsupported;
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented();
@@ -3727,6 +3786,7 @@ class Host {
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
   uint32_t next_context_ = 1;
   const void* id_owners_[RGFX_RESOURCE_ID_SMALL_CHUNKS] = {};
+  DisplayEvents display_events_;
   std::map<uint64_t, EventPort> events_;  // the shared events' ports, by name
   uint64_t event_names_ = 0;              // the last name given
   uint32_t display_context_ = 0;
@@ -3759,6 +3819,7 @@ class Host {
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
+  std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw

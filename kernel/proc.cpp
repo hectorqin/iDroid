@@ -30,7 +30,9 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "commpage.h"
 #include "cred.h"
@@ -518,10 +520,47 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
 }
 
-void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
+namespace {
+constexpr size_t kShebangRead = 512;
+
+// XNU shell image activation: read the first line of the script at guest_path
+// and split it on spaces and tabs. A '#' or newline ends the line; without
+// either within the bounded read it is not a shell image. The first word is
+// the interpreter and the rest are its arguments. XNU permits one such
+// interpreter activation, not recursive ones.
+bool read_shebang(const char* guest_path, std::vector<std::string>* words) {
+  char host[path::kMax];
+  if (path::resolve(guest_path, true, host)) return false;
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[kShebangRead];
+  ssize_t n = pread(fd, buf, sizeof buf, 0);
+  close(fd);
+  if (n < 3 || buf[0] != '#' || buf[1] != '!') return false;
+
+  ssize_t line_end = 2;
+  while (line_end < n && buf[line_end] != '\n' && buf[line_end] != '#') ++line_end;
+  if (line_end == n) return false;
+  ssize_t p = 2;
+  while (p < line_end) {
+    while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) ++p;
+    if (p >= line_end) break;
+    ssize_t q = p;
+    while (q < line_end && buf[q] != ' ' && buf[q] != '\t') ++q;
+    words->emplace_back(buf + p, q - p);
+    p = q;
+  }
+  return !words->empty();
+}
+}  // namespace
+
+void exec_image(const char* path_in, const char* invoked_path, const char* const* argv_in,
+                const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
+  char invoked_buf[path::kMax];
+  snprintf(invoked_buf, sizeof invoked_buf, "%s", invoked_path);
   int argc = 0, nenv = 0;
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
@@ -530,63 +569,52 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
-  // Support #! shebang scripts (e.g. dpkg maintainer scripts, /var/jb CLI scripts).
-  for (int depth = 0; g_sileo_enabled && depth < 4; ++depth) {
-    char host_path[path::kMax];
-    if (path::resolve(path_buf, true, host_path) != 0) break;
-    int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
-    if (sfd < 0) break;
-    char hdr[256];
-    ssize_t n = read(sfd, hdr, sizeof hdr - 1);
-    close(sfd);
-    if (n < 2 || hdr[0] != '#' || hdr[1] != '!') break;
-    hdr[n] = '\0';
-    char* nl = strpbrk(hdr, "\r\n");
-    if (nl) *nl = '\0';
-    char* p = hdr + 2;
-    while (*p == ' ' || *p == '\t') ++p;
-    if (!*p) break;
-    char* interp = p;
-    while (*p && *p != ' ' && *p != '\t') ++p;
-    char* opt = nullptr;
-    if (*p) {
-      *p++ = '\0';
-      while (*p == ' ' || *p == '\t') ++p;
-      if (*p) {
-        opt = p;
-        char* end = opt + strlen(opt);
-        while (end > opt && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+  // XNU shell image activation: replace a script with its interpreter, passing
+  // all interpreter arguments, the script path, then the original arguments.
+  // XNU allows one activation; the interpreter itself must be a Mach-O image.
+  // An opt-in Sileo injection may resolve a missing rootless interpreter under
+  // /var/jb for package maintainer and CLI scripts written against /bin/sh,
+  // /bin/bash and /usr/bin/env.
+  std::vector<std::string> shebang;
+  if (read_shebang(path_buf, &shebang)) {
+    std::string interpreter = shebang[0];
+    char host[path::kMax];
+    int resolve_error = path::resolve(interpreter.c_str(), true, host);
+    int exec_error = resolve_error == 0 && access(host, X_OK) != 0 ? errno : 0;
+    if ((resolve_error != 0 || exec_error != 0) && g_sileo_enabled) {
+      const char* fallback = nullptr;
+      if (interpreter == "/bin/sh") fallback = "/var/jb/bin/sh";
+      else if (interpreter == "/bin/bash") fallback = "/var/jb/bin/bash";
+      else if (interpreter == "/usr/bin/env") fallback = "/var/jb/usr/bin/env";
+      if (fallback) {
+        char fallback_host[path::kMax];
+        if (path::resolve(fallback, true, fallback_host) == 0 &&
+            access(fallback_host, X_OK) == 0) {
+          interpreter = fallback;
+          shebang[0] = fallback;
+          resolve_error = 0;
+          exec_error = 0;
+        }
       }
     }
-    const char* resolved_interp = interp;
-    char check_host[path::kMax];
-    if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0) {
-      if (strcmp(interp, "/bin/sh") == 0 &&
-          path::resolve("/var/jb/bin/sh", true, check_host) == 0 && access(check_host, R_OK) == 0) {
-        resolved_interp = "/var/jb/bin/sh";
-      } else if (strcmp(interp, "/bin/bash") == 0 &&
-                 path::resolve("/var/jb/bin/bash", true, check_host) == 0 && access(check_host, R_OK) == 0) {
-        resolved_interp = "/var/jb/bin/bash";
-      } else if (strcmp(interp, "/usr/bin/env") == 0 &&
-                 path::resolve("/var/jb/usr/bin/env", true, check_host) == 0 && access(check_host, R_OK) == 0) {
-        resolved_interp = "/var/jb/usr/bin/env";
-      }
+    if (resolve_error != 0 || exec_error != 0) {
+      logf("ikernel: cannot execute script interpreter %s: %s\n", interpreter.c_str(),
+           resolve_error ? "cannot resolve" : strerror(exec_error));
+      on_exit(127 << 8);
+      _exit(127);
     }
-    int extra = opt ? 2 : 1;
-    int tail = argc > 1 ? argc - 1 : 0;
-    int new_argc = extra + 1 + tail;
-    char** new_argv = static_cast<char**>(calloc(static_cast<size_t>(new_argc + 1), sizeof(char*)));
-    if (!new_argv) break;
-    int idx = 0;
-    new_argv[idx++] = strdup(resolved_interp);
-    if (opt) new_argv[idx++] = strdup(opt);
-    new_argv[idx++] = strdup(path_buf);
-    for (int i = 1; i < argc; ++i) new_argv[idx++] = argv[i];
+    ILOG(kLoad, "shebang %s -> %s", path_buf, interpreter.c_str());
+    const int new_argc = static_cast<int>(shebang.size()) + 1 + (argc > 1 ? argc - 1 : 0);
+    char** next = static_cast<char**>(calloc(new_argc + 1, sizeof(char*)));
+    int n = 0;
+    for (const std::string& word : shebang) next[n++] = strdup(word.c_str());
+    next[n++] = strdup(invoked_buf);
+    for (int i = 1; i < argc; ++i) next[n++] = argv[i];
     if (argc > 0) free(argv[0]);
     free(argv);
-    argv = new_argv;
+    argv = next;
     argc = new_argc;
-    snprintf(path_buf, sizeof path_buf, "%s", resolved_interp);
+    snprintf(path_buf, sizeof path_buf, "%s", interpreter.c_str());
   }
 
   ipc::set_reclaim_buffer(0, 0);
@@ -1017,6 +1045,12 @@ bool is_early_shed_appex(const char* path) {
   const std::string_view gp(path);
   const size_t appex = gp.find(".appex/");
   if (appex == std::string_view::npos || is_webkit_helper(gp)) return false;
+  // macOS WallpaperAgent keeps these providers attached to the desktop. It does
+  // not request them again after a kill, leaving a gray desktop. Give them the
+  // interactive extension threshold even during a burst of widget launches.
+  if (gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/") ||
+      gp.starts_with("/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/"))
+    return false;
   const size_t slash = gp.rfind('/', appex);
   const std::string_view bundle =
       (slash == std::string_view::npos) ? gp.substr(0, appex) : gp.substr(slash + 1, appex - slash - 1);
@@ -1052,16 +1086,22 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels) {
   return -1;
 }
 
-bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
-                       int tier0_appex_count) {
-  if (total_kb <= 0) return false;
-  long pct = avail_kb * 100 / total_kb;
-  if (pct < shed_levels(total_kb).ondemand_pct) return true;
-  if (pct >= 35 || tier0_appex_count <= 16) return false;
-  long swap_used_kb = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
-                          ? (swap_total_kb - swap_free_kb)
-                          : 0;
-  return (swap_used_kb * 100 / total_kb) >= 25 || tier0_appex_count > 32;
+int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                int early_appex) {
+  if (total_kb <= 0) return 0;
+  const long pct = avail_kb * 100 / total_kb;
+  const ShedLevels levels = shed_levels(total_kb);
+  if (pct < levels.severe_pct) return 16;
+  if (pct < levels.ondemand_pct) return 8;
+  if (pct >= 35 || early_appex <= 16) return 0;
+
+  // Above the low-memory threshold, shed only the excess. With 17 live
+  // extensions and high swap use, one brings the count back to 16. A full
+  // batch would give chronod up to seven more extensions to restart.
+  const long used = swap_total_kb > swap_free_kb && swap_free_kb >= 0
+                        ? swap_total_kb - swap_free_kb : 0;
+  const int limit = used * 100 / total_kb >= 25 ? 16 : 32;
+  return std::clamp(early_appex - limit, 0, 8);
 }
 
 namespace {
@@ -1112,10 +1152,9 @@ void shed_under_pressure() {
       if (is_early_shed_appex(p.path)) ++early_appex;
     }
   }
-  const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
-  if (!shed_tier0) return;
-  const bool severe = pct < levels.severe_pct;
+  const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  g->mem_level = static_cast<int32_t>(budget && pct >= 20 ? 20 : pct);
+  if (!budget) return;
 
   struct Victim {
     int32_t pid;
@@ -1148,7 +1187,6 @@ void shed_under_pressure() {
     uint64_t hash;
     int64_t at_ns;
   } shed[kCooldownCap];
-  const int budget = severe ? 16 : 8;
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
@@ -1767,7 +1805,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp);
+  exec_image(gpath, gpath, argv, envp);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1862,6 +1900,8 @@ trap::Sys fork() {
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[0]);
+  char invoked[path::kMax];
+  snprintf(invoked, sizeof invoked, "%s", gpath);
   if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
@@ -1880,7 +1920,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync_after_fork();
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(canonical, argv, envp);
+  exec_image(canonical, invoked, argv, envp);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
