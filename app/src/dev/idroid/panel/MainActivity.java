@@ -242,7 +242,7 @@ public final class MainActivity extends Activity {
     }
 
     private MacControls newMacControls() {
-        MacControls controls = new MacControls(this, () -> link);
+        MacControls controls = new MacControls(this, () -> link, () -> GuestClipboard.macMenu(this));
         if (macExternal != null) controls.setOnExternalToggle(macExternal::toggle);
         controls.setOnBarChange(() -> syncPerformanceOverlay(isInPictureInPictureMode()));
         return controls;
@@ -1029,6 +1029,8 @@ public final class MainActivity extends Activity {
                 BackgroundService.start(app);
                 bootGeneration = Kernel.generation();
             }
+            // The Mac has no SendToAndroid poller. Refresh Android's cached roots after repair.
+            if (Device.current(app) == Device.MAC) IosFiles.rootsChanged(app);
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (MicLink.available(app)) {
                 runOnUiThread(() -> {
