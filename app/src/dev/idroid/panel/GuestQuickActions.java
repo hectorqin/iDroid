@@ -300,7 +300,7 @@ final class GuestQuickActions {
             if (output == null || sameOutput(output, preferred)) checked = row.getId();
         }
         choices.check(checked);
-        choices.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+        RadioGroup.OnCheckedChangeListener changed = new RadioGroup.OnCheckedChangeListener() {
             private int selected = choices.getCheckedRadioButtonId();
             private boolean reverting;
 
@@ -333,6 +333,11 @@ final class GuestQuickActions {
                 status.postDelayed(updateStatus, 1800);
                 status.postDelayed(updateStatus, 3200);
             }
+        };
+        choices.setOnCheckedChangeListener(changed);
+        // An already checked System default can still be an explicit override of controller auto-routing.
+        choices.getChildAt(0).setOnClickListener(v -> {
+            if (sound.usesAutomaticOutput()) changed.onCheckedChanged(choices, v.getId());
         });
         box.addView(choices, MATCH_PARENT, WRAP_CONTENT);
         present();

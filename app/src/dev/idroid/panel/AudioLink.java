@@ -2,6 +2,7 @@
 
 package dev.idroid.panel;
 
+import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
@@ -88,10 +89,14 @@ final class AudioLink {
         return routingTrack == null ? null : routingTrack.getRoutedDevice();
     }
 
+    synchronized boolean usesAutomaticOutput() {
+        return outputSelection.isAutomatic();
+    }
+
     synchronized boolean preferOutput(AudioDeviceInfo output) {
         if (!running || outputs == null || (output != null && !output.isSink())) return false;
         int selected = output == null ? SessionAudioOutput.Selection.DEFAULT : output.getId();
-        if (selected == outputSelection.get()) return true;
+        if (selected == outputSelection.get() && !outputSelection.isAutomatic()) return true;
         outputSelection.set(selected);
         reprimeForOutput = routingTrack != null;
         return true;
@@ -106,13 +111,15 @@ final class AudioLink {
     private static boolean setTrackOutput(AudioTrack track, AudioDeviceInfo output) {
         try {
             return track.setPreferredDevice(output);
-        } catch (IllegalStateException | IllegalArgumentException | SecurityException ignored) {
+        } catch (IllegalStateException | IllegalArgumentException | SecurityException | UnsupportedOperationException ignored) {
             return false;
         }
     }
 
-    private synchronized AudioTrack openTrack(int rate, int mask, int bufferBytes) {
-        AudioDeviceInfo preferredOutput = preferredOutput();
+    private synchronized AudioTrack openTrack(int rate, int mask, int bufferBytes) throws IOException {
+        if (!running) throw new IOException("audio link stopped");
+        AudioDeviceInfo selected = preferredOutput();
+        AudioDeviceInfo preferredOutput = selected != null ? selected : automaticOutput();
         // An OEM can pin a low-latency track to the system route. For an explicit
         // device prefer a normal media track, still scoped to iDroid alone.
         AudioTrack track = new AudioTrack.Builder()
@@ -124,12 +131,15 @@ final class AudioLink {
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(preferredOutput == null && !systemAudioEffects()
+                .setPerformanceMode(selected == null && !systemAudioEffects()
                         ? AudioTrack.PERFORMANCE_MODE_LOW_LATENCY : AudioTrack.PERFORMANCE_MODE_NONE)
                 .build();
         routingTrack = track;
-        if (preferredOutput != null && !setTrackOutput(track, preferredOutput))
-            outputSelection.clearIf(preferredOutput.getId());  // a removed device must not prevent playback
+        if (preferredOutput != null && !setTrackOutput(track, preferredOutput) && selected != null) {
+            outputSelection.clearIf(selected.getId());
+            AudioDeviceInfo fallback = automaticOutput();
+            if (fallback != null && fallback.getId() != selected.getId()) setTrackOutput(track, fallback);
+        }
         reprimeForOutput = false;
         return track;
     }
@@ -147,6 +157,31 @@ final class AudioLink {
      */
     int outputLatencyMs() {
         return latencyMs;
+    }
+
+    private AudioDeviceInfo headset;
+
+    private AudioDeviceInfo automaticOutput() {
+        return outputSelection.isAutomatic() ? headset : null;
+    }
+
+    private static int outputId(AudioDeviceInfo device) {
+        return device == null ? SessionAudioOutput.Selection.DEFAULT : device.getId();
+    }
+
+    // The input-device and audio-device notifications can arrive in either order.
+    // A controller route change reprimes only the host AudioTrack, never the guest socket.
+    void devicesChanged(Context context) {
+        if (!running) return;
+        AudioDeviceInfo device = GamepadAudio.headset(context);
+        synchronized (this) {
+            if (!running) return;
+            headset = device;
+            AudioDeviceInfo selected = preferredOutput();
+            AudioDeviceInfo desired = selected != null ? selected : automaticOutput();
+            if (routingTrack != null && outputId(desired) != outputId(routingTrack.getPreferredDevice()))
+                reprimeForOutput = true;
+        }
     }
 
     /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */

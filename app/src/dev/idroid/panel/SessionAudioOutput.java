@@ -21,11 +21,19 @@ final class SessionAudioOutput {
     static final class Selection {
         static final int DEFAULT = -1;
         private int id = DEFAULT;
+        private boolean automatic = true;
 
         synchronized int get() { return id; }
-        synchronized void set(int output) { id = output; }
+        synchronized boolean isAutomatic() { return automatic; }
+        synchronized void set(int output) {
+            id = output;
+            automatic = false;
+        }
         synchronized void clearIf(int output) {
-            if (id == output) id = DEFAULT;
+            if (id == output && output != DEFAULT) {
+                id = DEFAULT;
+                automatic = true;
+            }
         }
     }
 }
