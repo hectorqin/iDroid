@@ -9,7 +9,7 @@ import unittest
 import wave
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import panel
@@ -25,7 +25,7 @@ class PanelListenTest(unittest.TestCase):
                 source.shutdown(socket.SHUT_WR)
                 output = io.StringIO()
                 with patch.object(panel.socket, "create_connection", return_value=client), \
-                        patch.object(panel.time, "time", return_value=100), redirect_stdout(output):
+                        patch.object(panel.time, "monotonic", return_value=100), redirect_stdout(output):
                     panel.main(["listen", str(path), "0.02"])
             with wave.open(str(path), "rb") as clip:
                 self.assertEqual(clip.getsampwidth(), 2)
@@ -52,3 +52,36 @@ class PanelListenTest(unittest.TestCase):
         self.assertEqual(list(struct.unpack("<20h", pcm)), expected)
         self.assertIn("Float32 input, PCM16 WAV", report)
         self.assertIn("0.01 s of sound", report)
+
+    def test_audio_received_after_deadline_is_excluded(self):
+        rate, channels, bits = 48000, 2, 16
+        before = struct.pack("<hh", 100, -100) * 240
+        after = struct.pack("<hh", 200, -200) * 240
+        arrivals = iter([
+            (0.0, struct.pack("<4I", panel.AUDIO, rate, channels, bits)),
+            (0.03125, before),
+            (0.078125, after),  # recv returned after the capture deadline
+        ])
+        now = 0.0
+
+        def recv(_size):
+            nonlocal now
+            now, data = next(arrivals)
+            return data
+
+        def clock():
+            return now
+
+        client = Mock(spec=socket.socket)
+        client.recv.side_effect = recv
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clip.wav"
+            with patch.object(panel.socket, "create_connection", return_value=client), \
+                    patch.object(panel.time, "monotonic", clock), redirect_stdout(io.StringIO()):
+                panel.main(["listen", str(path), "0.0625"])
+            with wave.open(str(path), "rb") as clip:
+                self.assertEqual(clip.getnframes(), 3000)
+                self.assertEqual(clip.readframes(1500), bytes(1500 * 4))
+                self.assertEqual(clip.readframes(240), before)
+                self.assertEqual(clip.readframes(1260), bytes(1260 * 4))
+        client.settimeout.assert_called_with(0.03125)

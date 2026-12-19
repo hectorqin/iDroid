@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -58,7 +59,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
@@ -109,6 +110,7 @@ int main(int argc, char** argv) {
   const char* wifi_socket = nullptr;
   int first_pid = -1;
   bool sileo_enabled = false;
+  bool island_fill = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -148,6 +150,12 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
+    else if (!strcmp(argv[i], "--dynamic-island") && i + 1 < argc) {
+      const char* how = argv[++i];
+      if (!strcmp(how, "always")) island_fill = true;
+      else if (strcmp(how, "activities")) usage();
+      iokit::g_dynamic_island = true;
+    }
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
       const char* path = argv[++i];
@@ -286,11 +294,15 @@ int main(int argc, char** argv) {
     // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
     // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
     // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
-    // dropped when the display differs from the last boot's, recorded beside the root.
+    // dropped when the display, or whether it has a Dynamic Island (--dynamic-island, the
+    // device tree's shape of it), differs from the last boot's, recorded beside the root. The
+    // display is the one IOKit describes: --panel's where it is given.
     const auto& phone = identity::get();
+    const unsigned width = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
+    const unsigned height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
     char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
-             identity::display_scale());
+    snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, identity::display_scale(),
+             iokit::g_dynamic_island ? " island" : "");
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');
@@ -312,6 +324,28 @@ int main(int argc, char** argv) {
           fclose(f);
         }
       }
+    }
+    // An idle Dynamic Island is a CAGainMapLayer, whose black comes from the display's gain map,
+    // which iDroid's framebuffer does not carry: the pill is not there until a Live Activity
+    // fills it. SpringBoard's default SBAlwaysRenderSystemApertureFillOnGPU draws its fill into
+    // the frame (found by #1412). --dynamic-island always sets it as a managed preference, a
+    // file of its own that SpringBoard's preferences are left alone by, and removed otherwise.
+    const std::string managed = std::string(root) + "/Library/Managed Preferences";
+    const std::string fill = managed + "/mobile/com.apple.springboard.plist";
+    if (island_fill) {
+      mkdir(managed.c_str(), 0755);
+      mkdir((managed + "/mobile").c_str(), 0755);
+      if (FILE* f = fopen(fill.c_str(), "w")) {
+        fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+              "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+              "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+              "<plist version=\"1.0\"><dict>"
+              "<key>SBAlwaysRenderSystemApertureFillOnGPU</key><true/>"
+              "</dict></plist>\n", f);
+        fclose(f);
+      }
+    } else {
+      unlink(fill.c_str());
     }
   }
   {

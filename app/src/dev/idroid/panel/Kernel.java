@@ -24,6 +24,12 @@ final class Kernel {
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
+    /**
+     * In the "panel" preferences: how the phone boots with iOS's Dynamic Island, "off" (the
+     * iPhone 14's notch), "activities" (the island, shown with Live Activities) or "always"
+     * (also its idle pill): --dynamic-island's mode.
+     */
+    static final String DYNAMIC_ISLAND = "dynamic_island_mode";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
     private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
     private static final String DEVICE_IDENTITY_PATH = "private/var/db/idroid/device-identity";
@@ -262,6 +268,11 @@ final class Kernel {
             if (display != null && !extra.contains("--phone-display")) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
+            }
+            String island = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(DYNAMIC_ISLAND, "off");
+            if (!"off".equals(island) && !extra.contains("--dynamic-island")) {
+                cmd.add("--dynamic-island");
+                cmd.add(island);
             }
         }
         if (cpuDisplay) {
