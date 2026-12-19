@@ -8,6 +8,7 @@
 #include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
+#include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "panel_clients.h"
@@ -98,8 +99,13 @@ pid_t fork_guest() {
   sandbox::before_fork();
   probes_before_fork();
   vm::share_before_fork();  // last: nothing fork_guest holds is taken under its lock
-  pid_t child = ::fork();
-  const int saved_errno = errno;
+  pid_t child;
+  int saved_errno;
+  {
+    auto placement = home_cores::before_clone();
+    child = ::fork();
+    saved_errno = errno;
+  }
   vm::share_after_fork();
   probes_after_fork();
   sandbox::after_fork(child == 0);
@@ -195,6 +201,7 @@ struct Proc {
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
+  TaskSuppressionPolicy task_suppression;  // TASK_SUPPRESSION_POLICY (macOS)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
   struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
@@ -517,7 +524,8 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 18): the --system-env
+
+// The strings added to a program's environment, into `out` (room for 19): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
@@ -549,6 +557,15 @@ int guest_env(const char* gpath, const char** out) {
     if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
   }
+  // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
+  // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
+  // 39-bit hosts have nothing there either), so a JVM asked for ZGC cannot start ("Failed to
+  // reserve enough address space for Java heap": Ani). _JAVA_OPTIONS, which the JVM reads
+  // after an app's own options, turns ZGC off: the JVM picks G1 instead. A JVM older than
+  // ZGC (JDK 8) refuses an option it does not know unless told to ignore those. Appended, so
+  // a _JAVA_OPTIONS of the program's own comes first and is the one used.
+  if (vm::guest_hi() < (uint64_t{1} << 43))
+    out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
   // Leave explicit developer overrides alone, including those used for tracing.
   if (identity::phone() && panel::motion_client(gpath)) {
     for (int i = 0; i < n; ++i)
@@ -1024,6 +1041,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     shm::Hold h(g->lock);
     self().dyld = {dyld.all_image_info_addr, dyld.all_image_info_size, false};
     if (notify_exec) {
+      // XNU resets requested suppression policy on exec while keeping task_role inherited
+      // (osfmk/kern/task.c, osfmk/kern/task_policy.c).
+      self().task_suppression = {};
       self().execs++;
       w.add_watchers(self());
       w.bump();
@@ -1284,7 +1304,12 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
         const bool root_exec = diskimage::root_exec(resolved, argv);
         const bool setuid_exec = (mode & S_ISUID) != 0 || root_exec;
         const bool setgid_exec = (mode & S_ISGID) != 0;
-        cred::exec_setid(uid, root_exec ? 0 : st.st_uid, setuid_exec);
+        const uint32_t file_uid = root_exec ? 0 : st.st_uid;
+        // XNU's exec_handle_sugid: every exec clears the taint, and a set-ID image sets it
+        // again where it changes the effective id (a process here belongs to no group but
+        // its effective one). zsh, exec'd by the setuid login, is not tainted.
+        const bool taints = (setuid_exec && cr.euid != file_uid) || (setgid_exec && cr.egid != st.st_gid);
+        cred::exec_setid(uid, file_uid, setuid_exec);
         cred::exec_setid(gid, st.st_gid, setgid_exec);
         cr.ruid = uid.real;
         cr.euid = uid.eff;
@@ -1292,7 +1317,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
         cr.rgid = gid.real;
         cr.egid = gid.eff;
         cr.svgid = gid.saved;
-        cr.sugid = cr.sugid || setuid_exec || setgid_exec;
+        cr.sugid = taints;
       }
     }
   }
@@ -1326,8 +1351,10 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
-  // The port's stable key from the start: thread_terminate finds a thread by it.
-  th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+  // Publish the new thread port key after guest_signals_on_exec, which clears the old image's.
+  __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
+                   __ATOMIC_RELEASE);
+  threads::qos_nice_reset_self();
 
   uint64_t lo, hi;
   auto stack = [&] { return loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port); };
@@ -1343,6 +1370,19 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     fatal("cannot load dyld: errno %d", e);
   }
   publish_dyld(dyld, notify_exec);
+  if (home_cores::until && home_cores::needs_watcher(
+          !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
+    auto* placement = new home_cores::Placement;
+    pthread_t thread;
+    if (int err = create_host_thread(&thread, nullptr, home_cores::watch, placement)) {
+      logf("home-cores: cannot start the watcher (error %d)", err);
+      delete placement;
+    } else {
+      home_cores::owner = placement;
+      pthread_detach(thread);
+      ILOG(kFrames, "home-cores: watching for the first swap after a touch");
+    }
+  }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {
@@ -2389,7 +2429,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   char** argv = copy_strings(a[3]);
   const char* spawn_path = canonical;
-  const char* added[18];
+  const char* added[20];
   const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -2769,7 +2809,8 @@ trap::Sys fork() {
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
     guest_signals_on_fork(th);
-    th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+    __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
+                     __ATOMIC_RELEASE);
   }
   trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
@@ -2799,7 +2840,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
-  const char* added[18];
+  const char* added[20];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
   prepare_exec_replace();
@@ -2809,7 +2850,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* env[20];
+  const char* env[22];
   int n = 0;
   env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   n += guest_env(canonical, env + n);
@@ -2828,6 +2869,26 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+int set_groups(const uint32_t* gids, uint32_t n) {
+  uint32_t kept[16];
+  uint32_t k = 0;
+  for (uint32_t i = 0; i < n && i < 16; ++i) {
+    bool dup = false;
+    for (uint32_t j = 0; j < k; ++j) dup |= kept[j] == gids[i];
+    if (!dup) kept[k++] = gids[i];
+  }
+  shm::Hold h(g->lock);
+  Cred& cr = cred();
+  if (cr.euid != 0) return d::EPERM_;
+  const uint32_t seq = cr.groups_seq;
+  __atomic_store_n(&cr.groups_seq, seq + 1, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  for (uint32_t i = 0; i < 16; ++i) __atomic_store_n(&cr.groups[i], i < k ? kept[i] : 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&cr.ngroups, k, __ATOMIC_RELAXED);
+  __atomic_store_n(&cr.groups_seq, seq + 2, __ATOMIC_RELEASE);
+  return 0;
+}
+
 bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result) {
   // Serialize the decision and commit with other setters and fork's credential snapshot.
   shm::Hold h(g->lock);
@@ -2837,9 +2898,12 @@ bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* 
   uint32_t& saved = gid ? cr.svgid : cr.svuid;
   idroid::cred::Ids ids{real, eff, saved};
   if (!idroid::cred::set_ids(ids, which, a, b, cr.euid == 0)) return false;
-  if (real != ids.real) real = ids.real;
-  if (eff != ids.eff) eff = ids.eff;
-  if (saved != ids.saved) saved = ids.saved;
+  // XNU's kauth_cred_proc_update(PROC_SETTOKEN_SETUGID): a credential that changes taints
+  // the process until its next exec.
+  if (real != ids.real || eff != ids.eff || saved != ids.saved) cr.sugid = true;
+  real = ids.real;
+  eff = ids.eff;
+  saved = ids.saved;
   *result = cr;
   return true;
 }
@@ -3864,6 +3928,22 @@ bool set_task_role_of_pid(int32_t pid, int32_t role) {
   Proc* p = by_pid(pid);
   if (!p || p->exited) return false;
   p->task_role = role;
+  return true;
+}
+
+bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  *out = p->task_suppression;
+  return true;
+}
+
+bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  p->task_suppression = policy;
   return true;
 }
 

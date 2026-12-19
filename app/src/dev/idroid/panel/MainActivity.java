@@ -843,6 +843,14 @@ public final class MainActivity extends Activity {
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
     }
 
+    @android.annotation.TargetApi(29)
+    @Override
+    public void onTopResumedActivityChanged(boolean topResumed) {
+        super.onTopResumedActivityChanged(topResumed);
+        // 分屏中设置页修改自动画中画后，面板可能一直处于 resumed，切回时不会再走 onResume。
+        if (topResumed) updatePip();
+    }
+
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
@@ -1165,7 +1173,7 @@ public final class MainActivity extends Activity {
         if (state == Kernel.State.NO_FIRMWARE)
             detail = getString(R.string.first_boot_no_firmware);
         else if (gpu)
-            detail = device.words(getString(R.string.gpu_required)).toString();
+            detail = device.words(getString(R.string.gpu_start_failed)).toString();
         else
             detail = getString(R.string.settings_title) + " → " + getString(R.string.settings_logs);
         panel.showFailure(device.words(getString(R.string.status_failed)).toString(), detail);

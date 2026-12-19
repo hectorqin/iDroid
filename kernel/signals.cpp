@@ -34,6 +34,7 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "ipc.h"
+#include "home_cores.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
@@ -88,6 +89,11 @@ static int deliverable_linux_to_darwin(int lsig) {
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
 }
 
+// SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV: what a guest instruction's fault raises.
+static bool is_fault_darwin_sig(int dsig) {
+  return dsig == 4 || dsig == 5 || dsig == 8 || dsig == 10 || dsig == 11;
+}
+
 static constexpr uint32_t kUncatchableDarwinMask = (1u << (9 - 1)) | (1u << (17 - 1));
 
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
@@ -101,6 +107,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
     if (lsig > 0) sigaddset(&set, lsig);
   }
   pthread_sigmask(SIG_BLOCK, &set, &old);
+  auto placement = home_cores::before_clone();
   int r = pthread_create(t, attr, main, arg);
   pthread_sigmask(SIG_SETMASK, &old, nullptr);
   return r;
@@ -434,7 +441,12 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
 
   DarwinSigFrame frame{};
   frame.si.signo = dsig;
-  if (lsi) {
+  if (lsi && is_fault_darwin_sig(dsig) && lsi->si_code > 0) {
+    // A fault (the kernel's: si_code above 0): the address, where Linux keeps it over a
+    // sender's pid and uid. One sent by kill or sigqueue keeps its sender's below.
+    frame.si.code = lsi->si_code;
+    frame.si.addr = reinterpret_cast<uint64_t>(lsi->si_addr);
+  } else if (lsi) {
     frame.si.err = lsi->si_errno ? d::err(lsi->si_errno) : 0;
     frame.si.code = lsi->si_code;
     frame.si.pid = sender_pid;
@@ -500,6 +512,42 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   m.pc = act.tramp;
   m.pstate &= ~0xf0000000ull;
   return true;
+}
+
+// A fault of guest code that the program catches (a JVM's implicit null checks, safepoint
+// polls and stack banging; a handler that reports a crash): a frame for its handler, which may
+// go on elsewhere by changing the context it is given. Blocked, ignored or not caught, the
+// fault ends the process, as on XNU.
+bool deliver_guest_fault(int sig, siginfo_t* si, ucontext_t* uc) {
+  // A fault on an allocated guest page is one its protection refuses: XNU's
+  // KERN_PROTECTION_FAILURE, SIGBUS (BUS_ADRERR), whatever Linux's SIGSEGV code (SEGV_ACCERR,
+  // or SEGV_MAPERR from Android 4.19's speculative page faults: handle_write_fault). An
+  // unmapped address stays SIGSEGV: outside the guest, or a free guest page (the host keeps
+  // those reserved, PROT_NONE), as mapping_access_failure tells them apart. A signal sent by
+  // kill or sigqueue (si_code not above 0) is no fault: it keeps its sender.
+  siginfo_t as_bus;
+  const uint64_t fault_addr = reinterpret_cast<uint64_t>(si->si_addr);
+  const bool sent = si->si_code <= 0;
+  if (sig == SIGSEGV && vm::fault_is_protection(si->si_code, fault_addr)) {
+    as_bus = *si;
+    as_bus.si_code = BUS_ADRERR;
+    si = &as_bus;
+    sig = SIGBUS;
+  }
+  const int dsig = proc::linux_signal_to_darwin(sig);
+  if (!is_fault_darwin_sig(dsig)) return false;
+  ThreadHost* th = current_thread();
+  if (!th) th = g_tls_th;
+  if (!th || (th->guest_sigmask & (1u << (dsig - 1)))) return false;
+  GuestSigAction act{};
+  {
+    SigActHold h;
+    act = g_guest_actions[dsig];
+    if (act.handler > 1 && (act.flags & kDarwinSaResethand)) g_guest_actions[dsig] = {};
+  }
+  if (act.handler <= 1 || !act.tramp) return false;
+  return deliver_guest_signal_frame(th, uc, dsig, act, si, sent ? translate_sender_pid(si) : 0,
+                                   th->guest_sigmask, true);
 }
 
 __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
@@ -1061,6 +1109,9 @@ ThreadHost* thread_prepare() {
   th->can_restart = 0;
   th->thread_port_key = 0;
   th->location_wait = nullptr;
+  th->qos_policy_state = 0;
+  th->nice_delta = INT32_MIN;
+  th->nice_lock = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1089,6 +1140,33 @@ ThreadHost* current_thread() {
   uint64_t sp = reinterpret_cast<uint64_t>(__builtin_frame_address(0));
   auto* th = reinterpret_cast<ThreadHost*>(sp & ~(ThreadHost::kStackSize - 1));
   return th->magic == ThreadHost::kMagic ? th : nullptr;
+}
+
+ThreadHost* self_thread() { return g_tls_th; }
+
+bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void* ctx) {
+  if (!port || !fn) return false;
+  // Confirm `port` is a live kThread send right owned by this task so a foreign task's
+  // thread port or recycled name can never touch a local thread.
+  const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+  if (!key) return false;
+  auto matches = [&](ThreadHost* th) {
+    const uint64_t k = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    return k ? k == key : __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port;
+  };
+  if (g_tls_th && matches(g_tls_th)) { fn(g_tls_th, ctx); return true; }
+  RetiredHold h;
+  ThreadHost* fallback = nullptr;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    const uint64_t tk = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (tk == key) { fn(th, ctx); return true; }
+    if (!tk && !fallback && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) fallback = th;
+  }
+  if (!fallback) return false;
+  fn(fallback, ctx);
+  return true;
 }
 
 void log_guest_frames(uint64_t fp) {
@@ -1437,6 +1515,11 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+  if (sig == SIGILL && si->si_code == ILL_ILLOPC && (m.pc & 3) == 0 && vm::range_in_guest(m.pc, 4)) {
+    uint32_t insn = 0;
+    if (read_guest(m.pc, &insn, sizeof insn))
+      logf("  insn %#010x", insn);
+  }
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
@@ -1724,10 +1807,12 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     case SIGILL:
       if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
+      if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
     case SIGTRAP:
       if (probe_hit(uc)) return;
+      if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;
     case SIGSEGV: {
@@ -1740,10 +1825,12 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
           try_heal_zero_x18_tsd_fault(uc, reinterpret_cast<uint64_t>(si->si_addr), th->tsd)) {
         return;
       }
+      if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "fault");
       break;
     }
     default:
+      if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "fault");
       break;
   }
