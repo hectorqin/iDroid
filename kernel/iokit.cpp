@@ -130,22 +130,15 @@ struct Value {
 
   const Value* get(const char* key) const;
 
-  // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
-  // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
-  // height as doubles).
+  // IOKit tags a double with 63 and a float with 31. Both carry a double payload.
   bool is_float() const { return bits == 63 || bits == 31; }
 
   // The number's value as a double.
   double real() const {
-    if (bits == 63) {
+    if (is_float()) {
       double d;
       memcpy(&d, &num, 8);
       return d;
-    }
-    if (bits == 31) {
-      float f;
-      memcpy(&f, &num, 4);
-      return f;
     }
     return static_cast<double>(static_cast<int64_t>(num));
   }
@@ -1163,6 +1156,18 @@ void sync_display_timing() {
       tval.b = true;
       set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", tval);
       set_prop(n.props, "IOMFBRGBSupportsCursorOnSCLregionKey", tval);
+      // WindowServer's display source limits (update_display_limits, reading
+      // IOMFBMaxSrcPixels): without this dictionary it caps scaled source surfaces at
+      // 1920x1200, so display overrides could not add modes larger than that. The flat
+      // budget is a 5120x4096 source raster, matching a Mac's IOMobileFramebufferShim.
+      Value src;
+      src.t = Value::kDict;
+      set_prop(src, "MaxSrcBufferWidth", make_num(16384, 32));
+      set_prop(src, "MaxSrcBufferHeight", make_num(16384, 32));
+      set_prop(src, "MaxSrcRectWidth", make_num(5120, 32));
+      set_prop(src, "MaxSrcRectTotal", make_num(5120ull * 4096, 32));
+      set_prop(src, "IOMFBMaxCompressedSizeInBytes", make_num(0, 32));
+      set_prop(n.props, "IOMFBMaxSrcPixels", std::move(src));
     }
   }
 }
@@ -5234,14 +5239,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
       auto method_reply = [&](const void* data, uint32_t size, std::span<const uint64_t> values) {
-        // Swaps and GPU calls take this path every frame. Reserve both counts, the padded
-        // in-band result, the scalars and the OOL size once, after the method sized its reply.
-        const size_t padded = (size_t{size} + 3) & ~size_t{3};
-        out.payload.reserve(4 + padded + 4 + 8 * scalar_out + 8);
-        out.inband(data, size);
-        out.u32(scalar_out);
-        if (scalar_out) out.append(values.data(), 8 * scalar_out);
-        out.u64(ool_written);
+        out.method_output(data, size, values.data(), scalar_out, ool_written);
       };
       if (event_port) {
         scalar_out = std::min(scalar_out, gpulink::kScalars);
